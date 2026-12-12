@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -580,6 +583,7 @@ struct SettingsWindowState {
     capturing_hotkey: bool,
     tracking_mouse: bool,
     accepted: bool,
+    closed: bool,
 }
 
 unsafe fn draw_settings_scene(
@@ -767,7 +771,7 @@ pub fn show_settings_dialog(owner: HWND, dpi: f32, current: &AppSettings) -> Opt
         apply_titlebar_dark_mode(dlg, current.theme == ThemeMode::Dark);
         center_window_on_monitor(dlg, owner);
 
-        let state = Box::new(SettingsWindowState {
+        let state = Rc::new(RefCell::new(SettingsWindowState {
             hwnd: dlg,
             dpi,
             d2d,
@@ -777,31 +781,49 @@ pub fn show_settings_dialog(owner: HWND, dpi: f32, current: &AppSettings) -> Opt
             capturing_hotkey: false,
             tracking_mouse: false,
             accepted: false,
-        });
-        let ptr = Box::into_raw(state);
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, ptr as isize);
+            closed: false,
+        }));
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
 
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
         let _ = SetFocus(dlg);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while !state.borrow().closed {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if ret.0 <= 0 {
+                if ret.0 == 0 {
+                    // Re-post application WM_QUIT so the outer main loop exits cleanly
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(dlg);
         let _ = SetFocus(owner);
 
-        let boxed = Box::from_raw(ptr);
-        if boxed.accepted {
-            Some(boxed.draft)
+        let st = state.borrow();
+        if st.accepted {
+            Some(st.draft.clone())
         } else {
             None
         }
     }
+}
+
+unsafe fn borrow_rc<T>(hwnd: HWND) -> Option<Rc<RefCell<T>>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<T>;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -810,11 +832,12 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowState;
-    if ptr.is_null() {
+    let Some(state_rc) = borrow_rc::<SettingsWindowState>(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
+    };
+    let Ok(mut st) = state_rc.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
     let scale = st.dpi / 96.0;
 
     match msg {
@@ -823,7 +846,8 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            if let Ok(rt) = st.d2d.ensure_target(hwnd, st.dpi) {
+            let dpi = st.dpi;
+            if let Ok(rt) = st.d2d.ensure_target(hwnd, dpi) {
                 rt.BeginDraw();
                 draw_settings_scene(&rt, &st.d2d, &st.layout, &st.draft, st.hover, st.capturing_hotkey);
                 if rt.EndDraw(None, None).is_err() {
@@ -846,6 +870,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 return LRESULT(1);
             }
+            drop(st);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
@@ -918,12 +943,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 SettingsHit::SaveBtn => {
                     st.draft.normalize();
                     st.accepted = true;
-                    PostQuitMessage(0);
+                    st.closed = true;
                     return LRESULT(0);
                 }
                 SettingsHit::CancelBtn => {
                     st.accepted = false;
-                    PostQuitMessage(0);
+                    st.closed = true;
                     return LRESULT(0);
                 }
                 SettingsHit::None => {}
@@ -950,25 +975,29 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             if vk == VK_ESCAPE.0 as u32 {
                 st.accepted = false;
-                PostQuitMessage(0);
+                st.closed = true;
                 return LRESULT(0);
             }
             if vk == VK_RETURN.0 as u32 {
                 st.draft.normalize();
                 st.accepted = true;
-                PostQuitMessage(0);
+                st.closed = true;
                 return LRESULT(0);
             }
-            LRESULT(0)
+            drop(st);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
         WM_CLOSE => {
             st.accepted = false;
-            PostQuitMessage(0);
+            st.closed = true;
             LRESULT(0)
         }
 
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            drop(st);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -1050,6 +1079,7 @@ struct PathDialogState {
     hover: PathHit,
     tracking_mouse: bool,
     accepted: bool,
+    closed: bool,
     result: Option<PathEditResult>,
 }
 
@@ -1144,7 +1174,7 @@ pub fn show_path_edit_dialog(
         let edit_path = mk_edit(initial_path, layout.path_pill);
         let edit_args = mk_edit(initial_args, layout.args_pill);
 
-        let state = Box::new(PathDialogState {
+        let state = Rc::new(RefCell::new(PathDialogState {
             dpi,
             theme,
             d2d,
@@ -1156,10 +1186,10 @@ pub fn show_path_edit_dialog(
             hover: PathHit::None,
             tracking_mouse: false,
             accepted: false,
+            closed: false,
             result: None,
-        });
-        let ptr = Box::into_raw(state);
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, ptr as isize);
+        }));
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
 
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
@@ -1167,22 +1197,29 @@ pub fn show_path_edit_dialog(
         let _ = SendMessageW(edit_path, EM_SETSEL, WPARAM(0), LPARAM(-1));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while !state.borrow().closed {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if ret.0 <= 0 {
+                if ret.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u32;
                 if vk == VK_ESCAPE.0 as u32 {
-                    PostQuitMessage(0);
+                    state.borrow_mut().closed = true;
                     continue;
                 }
                 if vk == VK_RETURN.0 as u32 {
-                    let st = &mut *ptr;
+                    let mut st = state.borrow_mut();
                     st.result = Some(PathEditResult {
                         display_name: get_window_string(st.edit_name),
                         path: get_window_string(st.edit_path),
                         arguments: get_window_string(st.edit_args),
                     });
                     st.accepted = true;
-                    PostQuitMessage(0);
+                    st.closed = true;
                     continue;
                 }
             }
@@ -1190,15 +1227,17 @@ pub fn show_path_edit_dialog(
             DispatchMessageW(&msg);
         }
 
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(dlg);
         let _ = DeleteObject(font);
-        let boxed = Box::from_raw(ptr);
-        let _ = DeleteObject(boxed.edit_bg_brush);
+        let bg_brush = state.borrow().edit_bg_brush;
+        let _ = DeleteObject(bg_brush);
         let _ = SetFocus(owner);
 
-        if boxed.accepted {
-            boxed.result
+        let mut st = state.borrow_mut();
+        if st.accepted {
+            st.result.take()
         } else {
             None
         }
@@ -1211,11 +1250,57 @@ unsafe extern "system" fn path_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PathDialogState;
-    if ptr.is_null() {
+    let Some(state_rc) = borrow_rc::<PathDialogState>(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    if msg == WM_LBUTTONDOWN {
+        let (hit, edit_path) = {
+            let Ok(st) = state_rc.try_borrow() else {
+                return LRESULT(0);
+            };
+            let scale = st.dpi / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            (st.layout.hit(x, y), st.edit_path)
+        };
+        // No RefMut held while running nested IFileOpenDialog modal loop!
+        match hit {
+            PathHit::BrowseFile => {
+                if let Some(p) = pick_single_path_dialog(hwnd, false) {
+                    set_window_string(edit_path, &p);
+                }
+            }
+            PathHit::BrowseDir => {
+                if let Some(p) = pick_single_path_dialog(hwnd, true) {
+                    set_window_string(edit_path, &p);
+                }
+            }
+            PathHit::OkBtn => {
+                if let Ok(mut st) = state_rc.try_borrow_mut() {
+                    st.result = Some(PathEditResult {
+                        display_name: get_window_string(st.edit_name),
+                        path: get_window_string(st.edit_path),
+                        arguments: get_window_string(st.edit_args),
+                    });
+                    st.accepted = true;
+                    st.closed = true;
+                }
+            }
+            PathHit::CancelBtn => {
+                if let Ok(mut st) = state_rc.try_borrow_mut() {
+                    st.accepted = false;
+                    st.closed = true;
+                }
+            }
+            PathHit::None => {}
+        }
+        return LRESULT(0);
     }
-    let st = &mut *ptr;
+
+    let Ok(mut st) = state_rc.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
     let scale = st.dpi / 96.0;
 
     match msg {
@@ -1231,7 +1316,8 @@ unsafe extern "system" fn path_dlg_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            if let Ok(rt) = st.d2d.ensure_target(hwnd, st.dpi) {
+            let dpi = st.dpi;
+            if let Ok(rt) = st.d2d.ensure_target(hwnd, dpi) {
                 rt.BeginDraw();
                 let theme = &st.theme;
                 if let Ok(brush) = rt.CreateSolidColorBrush(&theme.bg, None) {
@@ -1287,6 +1373,7 @@ unsafe extern "system" fn path_dlg_proc(
                 }
                 return LRESULT(1);
             }
+            drop(st);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
@@ -1320,44 +1407,15 @@ unsafe extern "system" fn path_dlg_proc(
             LRESULT(0)
         }
 
-        WM_LBUTTONDOWN => {
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            match st.layout.hit(x, y) {
-                PathHit::BrowseFile => {
-                    if let Some(p) = pick_single_path_dialog(hwnd, false) {
-                        set_window_string(st.edit_path, &p);
-                    }
-                }
-                PathHit::BrowseDir => {
-                    if let Some(p) = pick_single_path_dialog(hwnd, true) {
-                        set_window_string(st.edit_path, &p);
-                    }
-                }
-                PathHit::OkBtn => {
-                    st.result = Some(PathEditResult {
-                        display_name: get_window_string(st.edit_name),
-                        path: get_window_string(st.edit_path),
-                        arguments: get_window_string(st.edit_args),
-                    });
-                    st.accepted = true;
-                    PostQuitMessage(0);
-                }
-                PathHit::CancelBtn => {
-                    st.accepted = false;
-                    PostQuitMessage(0);
-                }
-                PathHit::None => {}
-            }
-            LRESULT(0)
-        }
-
         WM_CLOSE => {
             st.accepted = false;
-            PostQuitMessage(0);
+            st.closed = true;
             LRESULT(0)
         }
 
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            drop(st);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }

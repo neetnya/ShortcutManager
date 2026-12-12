@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -20,6 +21,7 @@ pub struct SingleInstanceGuard {
     mutex: HANDLE,
     event: HANDLE,
     stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
 }
 
 impl SingleInstanceGuard {
@@ -43,27 +45,28 @@ impl SingleInstanceGuard {
                 mutex,
                 event,
                 stop: Arc::new(AtomicBool::new(false)),
+                listener: None,
             })
         }
     }
 
     /// Spawns a background listener that wakes the main window whenever a second instance launches.
-    pub fn start_activation_listener(&self, target_hwnd: HWND) {
-        if self.event.is_invalid() || target_hwnd.is_invalid() {
+    pub fn start_activation_listener(&mut self, target_hwnd: HWND) {
+        if self.event.is_invalid() || target_hwnd.is_invalid() || self.listener.is_some() {
             return;
         }
         let event_raw = self.event.0 as isize;
         let hwnd_raw = target_hwnd.0 as isize;
         let stop = Arc::clone(&self.stop);
 
-        std::thread::Builder::new()
+        self.listener = std::thread::Builder::new()
             .name("sm-activate".into())
             .spawn(move || unsafe {
                 let h_event = HANDLE(event_raw as *mut _);
                 let hwnd = HWND(hwnd_raw as *mut _);
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) {
                     let rc = WaitForSingleObject(h_event, INFINITE);
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if rc.0 == 0 {
@@ -79,14 +82,24 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         unsafe {
             if !self.event.is_invalid() {
                 let _ = SetEvent(self.event);
+            }
+        }
+        // Always join listener thread BEFORE closing the event handle!
+        if let Some(handle) = self.listener.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            if !self.event.is_invalid() {
                 let _ = CloseHandle(self.event);
+                self.event = HANDLE::default();
             }
             if !self.mutex.is_invalid() {
                 let _ = CloseHandle(self.mutex);
+                self.mutex = HANDLE::default();
             }
         }
     }

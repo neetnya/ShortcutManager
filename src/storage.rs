@@ -1,6 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::{AppSettings, ConfigData, ShortcutGroup};
@@ -9,8 +10,7 @@ use crate::model::{AppSettings, ConfigData, ShortcutGroup};
 #[derive(Debug, Clone)]
 pub struct PathResolver {
     base_dir: PathBuf,
-    base_lower: String,
-    base_with_sep_lower: String,
+    base_components_lower: Vec<String>,
 }
 
 impl PathResolver {
@@ -23,14 +23,12 @@ impl PathResolver {
     }
 
     pub fn new(base_dir: PathBuf) -> Self {
-        let clean = normalize_slashes(&base_dir);
-        let trimmed = clean.trim_end_matches('\\').to_string();
-        let base_lower = trimmed.to_lowercase();
-        let base_with_sep_lower = format!("{}\\", base_lower);
+        let normalized = normalize_path_lexical(&base_dir);
+        let base_path = PathBuf::from(&normalized);
+        let base_components_lower = path_components_lower(&base_path);
         Self {
-            base_dir: PathBuf::from(&trimmed),
-            base_lower,
-            base_with_sep_lower,
+            base_dir: base_path,
+            base_components_lower,
         }
     }
 
@@ -40,22 +38,28 @@ impl PathResolver {
 
     /// Converts an absolute path under `base_dir` to a relative storage path;
     /// paths outside `base_dir` stay absolute.
+    /// Compares path components case-insensitively without slicing by lowercased byte offsets.
     pub fn to_storage_path(&self, raw: &str) -> String {
         let trimmed = raw.trim().trim_matches('"');
         if trimmed.is_empty() {
             return String::new();
         }
         let abs = self.resolve(trimmed);
-        let abs_clean = abs.trim_end_matches('\\');
-        let abs_lower = abs_clean.to_lowercase();
+        let abs_path = Path::new(&abs);
+        let abs_comps_orig = path_components_raw(abs_path);
+        let abs_comps_lower: Vec<String> =
+            abs_comps_orig.iter().map(|c| c.to_lowercase()).collect();
 
-        if abs_lower == self.base_lower {
-            return ".".to_string();
-        }
-        if abs_lower.starts_with(&self.base_with_sep_lower) {
-            let rel = &abs_clean[self.base_with_sep_lower.len()..];
-            if !rel.is_empty() && !rel.starts_with("..") {
-                return rel.to_string();
+        if !self.base_components_lower.is_empty()
+            && abs_comps_lower.len() >= self.base_components_lower.len()
+            && abs_comps_lower[..self.base_components_lower.len()] == self.base_components_lower[..]
+        {
+            let tail = &abs_comps_orig[self.base_components_lower.len()..];
+            if tail.is_empty() {
+                return ".".to_string();
+            }
+            if !tail.iter().any(|c| c == "..") {
+                return tail.join("\\");
             }
         }
         abs
@@ -95,8 +99,25 @@ impl PathResolver {
     }
 }
 
-fn normalize_slashes(p: &Path) -> String {
-    p.to_string_lossy().replace('/', "\\")
+fn path_components_raw(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str().to_string_lossy().to_string()),
+            Component::RootDir => out.push("\\".to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => out.push("..".to_string()),
+            Component::Normal(s) => out.push(s.to_string_lossy().to_string()),
+        }
+    }
+    out
+}
+
+fn path_components_lower(path: &Path) -> Vec<String> {
+    path_components_raw(path)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect()
 }
 
 fn normalize_path_lexical(path: &Path) -> String {
@@ -215,6 +236,12 @@ impl PortableStore {
     }
 }
 
+#[derive(Serialize)]
+struct ConfigDataRef<'a> {
+    version: u32,
+    groups: &'a [ShortcutGroup],
+}
+
 pub fn load_config(store: &PortableStore) -> Vec<ShortcutGroup> {
     if let Some(cfg) = store.load::<ConfigData>() {
         if !cfg.groups.is_empty() {
@@ -225,10 +252,7 @@ pub fn load_config(store: &PortableStore) -> Vec<ShortcutGroup> {
 }
 
 pub fn save_config(store: &mut PortableStore, groups: &[ShortcutGroup]) -> std::io::Result<()> {
-    let cfg = ConfigData {
-        version: 2,
-        groups: groups.to_vec(),
-    };
+    let cfg = ConfigDataRef { version: 2, groups };
     store.save(&cfg)
 }
 
@@ -268,10 +292,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
 
-    // Use Windows MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH) for atomic replacement
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{

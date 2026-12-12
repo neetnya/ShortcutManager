@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, WPARAM};
 use windows::Win32::System::Com::{
@@ -117,8 +118,13 @@ pub fn create_import_items(
 }
 
 /// Launches a shortcut item on a dedicated background STA thread so the UI never stalls.
-/// On completion, posts `WM_APP_OPEN_RESULT` to `notify_hwnd` with a boxed `Option<String>` error in LPARAM.
-pub fn open_item_async(notify_hwnd: HWND, full_path: String, arguments: String) {
+/// On completion, pushes `Option<String>` error into `results` and posts a valueless `WM_APP_OPEN_RESULT`.
+pub fn open_item_async(
+    notify_hwnd: HWND,
+    full_path: String,
+    arguments: String,
+    results: Arc<Mutex<VecDeque<Option<String>>>>,
+) {
     let hwnd_raw = notify_hwnd.0 as isize;
     std::thread::Builder::new()
         .name("sm-open".into())
@@ -131,14 +137,15 @@ pub fn open_item_async(notify_hwnd: HWND, full_path: String, arguments: String) 
                 }
                 res
             };
-            let boxed = Box::new(err);
-            let ptr = Box::into_raw(boxed) as isize;
+            if let Ok(mut q) = results.lock() {
+                q.push_back(err);
+            }
             unsafe {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut _),
                     WM_APP_OPEN_RESULT,
                     WPARAM(0),
-                    LPARAM(ptr),
+                    LPARAM(0),
                 );
             }
         })

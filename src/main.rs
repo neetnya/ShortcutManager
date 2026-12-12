@@ -126,6 +126,16 @@ mod tests {
         assert_eq!(r.to_storage_path(r"D:\Tools\App2\a.txt"), r"D:\Tools\App2\a.txt");
         assert_eq!(r.resolve(r"docs\a.txt"), r"D:\Tools\App\docs\a.txt");
         assert_eq!(r.resolve(r"C:\Windows"), r"C:\Windows");
+
+        // Drive-root base_dir must preserve root backslash
+        let root_r = PathResolver::new(PathBuf::from(r"E:\"));
+        assert_eq!(root_r.resolve(r"docs\a.txt"), r"E:\docs\a.txt");
+        assert_eq!(root_r.to_storage_path(r"E:\docs\a.txt"), r"docs\a.txt");
+        assert_eq!(root_r.to_storage_path(r"E:\"), ".");
+
+        // Case-length-changing Unicode (U+0130 'İ' -> 3 bytes lowercase) must not panic
+        let uni_r = PathResolver::new(PathBuf::from(r"D:\İApp"));
+        assert_eq!(uni_r.to_storage_path(r"D:\İApp\sub\test.txt"), r"sub\test.txt");
     }
 
     #[test]

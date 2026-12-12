@@ -85,8 +85,8 @@ impl TrayIcon {
         }
     }
 
-    /// Shows the native Win32 tray context menu and returns the selected command ID (if any).
-    pub fn show_context_menu(&self) -> Option<u32> {
+    /// Shows the native Win32 tray context menu for `hwnd` without requiring a borrow of `TrayIcon`.
+    pub fn show_context_menu_for(hwnd: HWND) -> Option<u32> {
         unsafe {
             let hmenu = CreatePopupMenu().ok()?;
             let show_txt = to_wide_null("显示主窗口");
@@ -105,17 +105,17 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
 
             let cmd = TrackPopupMenuEx(
                 hmenu,
                 (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                 pt.x,
                 pt.y,
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
 
             if cmd.0 > 0 {
