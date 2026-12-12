@@ -48,17 +48,19 @@ pub struct RenderViewState {
     pub drag_indicator: Option<DragIndicator>,
     pub dragging_tile: Option<usize>,
     pub dragging_tab: Option<usize>,
-    pub external_drop_active: bool,
     pub search_focused: bool,
     pub renaming_tile: Option<usize>,
     pub renaming_tab: Option<usize>,
     pub hotkey_registered: bool,
 }
 
+const MAX_D2D_ICON_BITMAPS: usize = 512;
+
 pub struct Renderer {
     d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
     icon_bitmaps: HashMap<String, ID2D1Bitmap>,
     dashed_stroke: Option<ID2D1StrokeStyle>,
 
@@ -175,6 +177,7 @@ impl Renderer {
                 d2d_factory,
                 _dwrite_factory: dwrite_factory,
                 target: None,
+                brush: None,
                 icon_bitmaps: HashMap::new(),
                 dashed_stroke,
                 fmt_tab,
@@ -190,9 +193,10 @@ impl Renderer {
         }
     }
 
-    /// Drops the GPU render target & D2D icon bitmaps (called when minimized to tray or on D2DERR_RECREATE_TARGET).
+    /// Drops the GPU/software render target, brush & D2D icon bitmaps (called when minimized to tray or on device lost).
     pub fn discard_device_resources(&mut self) {
         self.icon_bitmaps.clear();
+        self.brush = None;
         self.target = None;
     }
 
@@ -242,6 +246,16 @@ impl Renderer {
                 .CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            self.brush = Some(brush);
             self.target = Some(rt);
             Ok(())
         }
@@ -262,7 +276,7 @@ impl Renderer {
         if self.ensure_target(hwnd, dpi).is_err() {
             return;
         }
-        let Some(hwnd_rt) = self.target.clone() else {
+        let (Some(hwnd_rt), Some(brush)) = (self.target.clone(), self.brush.clone()) else {
             return;
         };
 
@@ -275,23 +289,29 @@ impl Renderer {
 
             let icon_px = ((ICON_DIP * dpi / 96.0).round() as u32).clamp(48, 256);
 
-            // Pre-materialize D2D bitmaps for visible icons
+            // Resolve path + cache key ONCE per visible tile and pre-materialize D2D bitmaps
             let group = state.current_group();
-            for tile in &layout.tiles {
-                if tile.rect.bottom < layout.grid_viewport.top
-                    || tile.rect.top > layout.grid_viewport.bottom
+            let mut tile_bitmaps: Vec<Option<ID2D1Bitmap>> = vec![None; layout.tiles.len()];
+            for (slot, tile) in layout.tiles.iter().enumerate() {
+                if tile.rect.bottom < layout.grid_viewport.top - 10.0
+                    || tile.rect.top > layout.grid_viewport.bottom + 10.0
                 {
                     continue;
                 }
                 let item = &group.items[tile.item_idx];
                 let full = item.full_path(resolver);
                 let key = IconService::cache_key(&full, item.is_directory, icon_px);
-                if !self.icon_bitmaps.contains_key(&key) {
-                    if let Some(data) = icons.get_or_enqueue(&full, item.is_directory, icon_px, hwnd)
-                    {
-                        if let Some(bmp) = create_d2d_bitmap(&rt, &data) {
-                            self.icon_bitmaps.insert(key, bmp);
+                if let Some(existing) = self.icon_bitmaps.get(&key) {
+                    tile_bitmaps[slot] = Some(existing.clone());
+                } else if let Some(data) =
+                    icons.get_or_enqueue(&full, item.is_directory, icon_px, hwnd)
+                {
+                    if let Some(bmp) = create_d2d_bitmap(&rt, &data) {
+                        if self.icon_bitmaps.len() >= MAX_D2D_ICON_BITMAPS {
+                            self.icon_bitmaps.clear();
                         }
+                        tile_bitmaps[slot] = Some(bmp.clone());
+                        self.icon_bitmaps.insert(key, bmp);
                     }
                 }
             }
@@ -299,14 +319,13 @@ impl Renderer {
             rt.BeginDraw();
             self.draw_scene(
                 &rt,
-                icon_px,
+                &brush,
                 theme,
                 layout,
                 state,
                 settings,
                 view,
-                resolver,
-                &self.icon_bitmaps,
+                &tile_bitmaps,
             );
             let hr = rt.EndDraw(None, None);
             if hr.is_err() {
@@ -320,30 +339,25 @@ impl Renderer {
     unsafe fn draw_scene(
         &self,
         rt: &ID2D1RenderTarget,
-        icon_px: u32,
+        brush: &ID2D1SolidColorBrush,
         theme: &Theme,
         layout: &UiLayout,
         state: &AppState,
         settings: &AppSettings,
         view: &RenderViewState,
-        resolver: &PathResolver,
-        bitmaps: &HashMap<String, ID2D1Bitmap>,
+        tile_bitmaps: &[Option<ID2D1Bitmap>],
     ) {
-        let Ok(brush) = rt.CreateSolidColorBrush(&theme.bg, None) else {
-            return;
-        };
-
         // 1. Background
         rt.Clear(Some(&theme.bg));
 
         // 2. Top Header Bar
         brush.SetColor(&theme.header_bg);
-        rt.FillRectangle(&d2d_rect(layout.header_rect), &brush);
+        rt.FillRectangle(&d2d_rect(layout.header_rect), brush);
         brush.SetColor(&theme.border);
         rt.DrawLine(
             pt(0.0, layout.header_rect.bottom - 0.5),
             pt(layout.width, layout.header_rect.bottom - 0.5),
-            &brush,
+            brush,
             1.0,
             None,
         );
@@ -363,12 +377,12 @@ impl Renderer {
             let rr = rrect(tab.rect, 7.0);
             if active {
                 brush.SetColor(&theme.tab_active_bg);
-                rt.FillRoundedRectangle(&rr, &brush);
+                rt.FillRoundedRectangle(&rr, brush);
                 brush.SetColor(&theme.accent_border);
-                rt.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
             } else if hovered {
                 brush.SetColor(&theme.surface_subtle);
-                rt.FillRoundedRectangle(&rr, &brush);
+                rt.FillRoundedRectangle(&rr, brush);
             }
 
             // Tab name (skip text when inline-renaming this tab)
@@ -381,7 +395,7 @@ impl Renderer {
                     &theme.text_primary
                 });
                 let fmt = if active { &self.fmt_tab_active } else { &self.fmt_tab };
-                draw_text(rt, &group.name, fmt, tab.text_rect, &brush);
+                draw_text(rt, &group.name, fmt, tab.text_rect, brush);
             }
 
             // Item count badge pill
@@ -390,7 +404,7 @@ impl Renderer {
             } else {
                 &theme.badge_bg
             });
-            rt.FillRoundedRectangle(&rrect(tab.badge_rect, 9.0), &brush);
+            rt.FillRoundedRectangle(&rrect(tab.badge_rect, 9.0), brush);
             brush.SetColor(if active {
                 &theme.accent
             } else {
@@ -401,7 +415,7 @@ impl Renderer {
                 &group.items.len().to_string(),
                 &self.fmt_badge,
                 tab.badge_rect,
-                &brush,
+                brush,
             );
         }
 
@@ -417,13 +431,13 @@ impl Renderer {
                     } else {
                         tab.rect.left - 3.0
                     };
-                    draw_insertion_bar(rt, &brush, theme.accent, x, tab.rect.top + 3.0, tab.rect.bottom - 3.0);
+                    draw_insertion_bar(rt, brush, theme.accent, x, tab.rect.top + 3.0, tab.rect.bottom - 3.0);
                 }
             }
             Some(DragIndicator::TabEnd) => {
                 if let Some(last) = layout.tabs.last() {
                     let x = last.rect.right + 4.0;
-                    draw_insertion_bar(rt, &brush, theme.accent, x, last.rect.top + 3.0, last.rect.bottom - 3.0);
+                    draw_insertion_bar(rt, brush, theme.accent, x, last.rect.top + 3.0, last.rect.bottom - 3.0);
                 }
             }
             _ => {}
@@ -432,20 +446,20 @@ impl Renderer {
 
         // Top bar utility buttons
         if let Some(r) = layout.tab_left_btn {
-            draw_icon_button(rt, &brush, theme, r, view.hover == HitTarget::TabScrollLeft, false, false);
-            draw_chevron(rt, &brush, r, true, theme.text_secondary);
+            draw_icon_button(rt, brush, theme, r, view.hover == HitTarget::TabScrollLeft, false);
+            draw_chevron(rt, brush, r, true, theme.text_secondary);
         }
         if let Some(r) = layout.tab_right_btn {
-            draw_icon_button(rt, &brush, theme, r, view.hover == HitTarget::TabScrollRight, false, false);
-            draw_chevron(rt, &brush, r, false, theme.text_secondary);
+            draw_icon_button(rt, brush, theme, r, view.hover == HitTarget::TabScrollRight, false);
+            draw_chevron(rt, brush, r, false, theme.text_secondary);
         }
 
         // New group '+' button
         let hover_new = view.hover == HitTarget::NewGroupBtn;
-        draw_icon_button(rt, &brush, theme, layout.new_group_btn, hover_new, false, false);
+        draw_icon_button(rt, brush, theme, layout.new_group_btn, hover_new, false);
         draw_plus_icon(
             rt,
-            &brush,
+            brush,
             layout.new_group_btn,
             if hover_new { theme.accent } else { theme.text_secondary },
         );
@@ -453,10 +467,10 @@ impl Renderer {
         // Pin button
         let hover_pin = view.hover == HitTarget::PinBtn;
         let pinned = settings.always_on_top;
-        draw_icon_button(rt, &brush, theme, layout.pin_btn, hover_pin, pinned, false);
+        draw_icon_button(rt, brush, theme, layout.pin_btn, hover_pin, pinned);
         draw_pin_icon(
             rt,
-            &brush,
+            brush,
             layout.pin_btn,
             if pinned || hover_pin { theme.accent } else { theme.text_secondary },
             pinned,
@@ -464,10 +478,10 @@ impl Renderer {
 
         // Theme toggle button
         let hover_theme = view.hover == HitTarget::ThemeBtn;
-        draw_icon_button(rt, &brush, theme, layout.theme_btn, hover_theme, false, false);
+        draw_icon_button(rt, brush, theme, layout.theme_btn, hover_theme, false);
         draw_theme_icon(
             rt,
-            &brush,
+            brush,
             layout.theme_btn,
             theme.dark,
             if hover_theme { theme.accent } else { theme.text_secondary },
@@ -476,10 +490,10 @@ impl Renderer {
 
         // Settings gear button
         let hover_set = view.hover == HitTarget::SettingsBtn;
-        draw_icon_button(rt, &brush, theme, layout.settings_btn, hover_set, false, false);
+        draw_icon_button(rt, brush, theme, layout.settings_btn, hover_set, false);
         draw_gear_icon(
             rt,
-            &brush,
+            brush,
             layout.settings_btn,
             if hover_set { theme.accent } else { theme.text_secondary },
         );
@@ -487,7 +501,7 @@ impl Renderer {
         // 3. Search Bar Row
         let pill_rr = rrect(layout.search_pill_rect, 8.0);
         brush.SetColor(&theme.surface);
-        rt.FillRoundedRectangle(&pill_rr, &brush);
+        rt.FillRoundedRectangle(&pill_rr, brush);
         brush.SetColor(if view.search_focused {
             &theme.accent
         } else {
@@ -495,7 +509,7 @@ impl Renderer {
         });
         rt.DrawRoundedRectangle(
             &pill_rr,
-            &brush,
+            brush,
             if view.search_focused { 1.5 } else { 1.0 },
             None,
         );
@@ -509,15 +523,15 @@ impl Renderer {
         );
         draw_search_icon(
             rt,
-            &brush,
+            brush,
             mag_rect,
             if view.search_focused { theme.accent } else { theme.text_muted },
         );
 
-        // Placeholder text when filter is empty (for offscreen/inactive rendering)
+        // Placeholder text when filter is empty and search box is unfocused
         if state.filter_text.is_empty() && !view.search_focused {
             brush.SetColor(&theme.text_muted);
-            draw_text(rt, "搜索快捷方式或路径... (Ctrl+F)", &self.fmt_small, layout.search_edit_rect, &brush);
+            draw_text(rt, "搜索快捷方式或路径... (Ctrl+F)", &self.fmt_small, layout.search_edit_rect, brush);
         }
 
         // Clear '×' button
@@ -525,11 +539,11 @@ impl Renderer {
             let hover_clr = view.hover == HitTarget::SearchClearBtn;
             if hover_clr {
                 brush.SetColor(&theme.surface_subtle);
-                rt.FillRoundedRectangle(&rrect(clear_r, 5.0), &brush);
+                rt.FillRoundedRectangle(&rrect(clear_r, 5.0), brush);
             }
             draw_close_x(
                 rt,
-                &brush,
+                brush,
                 clear_r,
                 if hover_clr { theme.text_primary } else { theme.text_muted },
             );
@@ -544,18 +558,18 @@ impl Renderer {
             format!("共 {} 项", total_in_group)
         };
         brush.SetColor(&theme.surface_subtle);
-        rt.FillRoundedRectangle(&rrect(layout.count_pill_rect, 8.0), &brush);
+        rt.FillRoundedRectangle(&rrect(layout.count_pill_rect, 8.0), brush);
         brush.SetColor(&theme.text_secondary);
-        draw_text(rt, &count_text, &self.fmt_badge, layout.count_pill_rect, &brush);
+        draw_text(rt, &count_text, &self.fmt_badge, layout.count_pill_rect, brush);
 
         // 4. Content Grid Area (clipped to grid_viewport)
         rt.PushAxisAlignedClip(&d2d_rect(layout.grid_viewport), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         if layout.tiles.is_empty() {
-            self.draw_empty_state(rt, &brush, theme, layout, state);
+            self.draw_empty_state(rt, brush, theme, layout, state);
         } else {
             let group = state.current_group();
-            for tile in &layout.tiles {
+            for (slot, tile) in layout.tiles.iter().enumerate() {
                 if tile.rect.bottom < layout.grid_viewport.top - 10.0
                     || tile.rect.top > layout.grid_viewport.bottom + 10.0
                 {
@@ -576,23 +590,21 @@ impl Renderer {
                 } else {
                     brush.SetColor(&theme.surface);
                 }
-                rt.FillRoundedRectangle(&card_rr, &brush);
+                rt.FillRoundedRectangle(&card_rr, brush);
 
                 // Card border
                 if selected {
                     brush.SetColor(&theme.accent);
-                    rt.DrawRoundedRectangle(&card_rr, &brush, 1.5, None);
+                    rt.DrawRoundedRectangle(&card_rr, brush, 1.5, None);
                 } else if hovered {
                     brush.SetColor(&theme.accent_border);
-                    rt.DrawRoundedRectangle(&card_rr, &brush, 1.0, None);
+                    rt.DrawRoundedRectangle(&card_rr, brush, 1.0, None);
                 } else {
                     brush.SetColor(&theme.border);
-                    rt.DrawRoundedRectangle(&card_rr, &brush, 1.0, None);
+                    rt.DrawRoundedRectangle(&card_rr, brush, 1.0, None);
                 }
 
-                // Icon bitmap or crisp vector fallback
-                let full = item.full_path(resolver);
-                let key = IconService::cache_key(&full, item.is_directory, icon_px);
+                // Icon bitmap (already resolved once in render()) or crisp vector fallback
                 let opacity = if dragging {
                     0.45
                 } else if !item.exists {
@@ -601,7 +613,7 @@ impl Renderer {
                     1.0
                 };
 
-                if let Some(bmp) = bitmaps.get(&key) {
+                if let Some(bmp) = tile_bitmaps.get(slot).and_then(|o| o.as_ref()) {
                     rt.DrawBitmap(
                         bmp,
                         Some(&d2d_rect(tile.icon_rect)),
@@ -610,7 +622,7 @@ impl Renderer {
                         None,
                     );
                 } else {
-                    draw_fallback_icon(rt, &brush, theme, tile.icon_rect, item.is_directory);
+                    draw_fallback_icon(rt, brush, theme, tile.icon_rect, item.is_directory);
                 }
 
                 // Missing path indicator badge (amber dot in top-right corner)
@@ -621,7 +633,7 @@ impl Renderer {
                         radiusX: 3.5,
                         radiusY: 3.5,
                     };
-                    rt.FillEllipse(&dot, &brush);
+                    rt.FillEllipse(&dot, brush);
                 }
 
                 // Tile label (hidden while inline-renaming this tile)
@@ -637,7 +649,7 @@ impl Renderer {
                         col.a = 0.5;
                     }
                     brush.SetColor(&col);
-                    draw_text(rt, &item.effective_name(), &self.fmt_tile, tile.label_rect, &brush);
+                    draw_text(rt, &item.effective_name(), &self.fmt_tile, tile.label_rect, brush);
                 }
             }
 
@@ -655,7 +667,7 @@ impl Renderer {
                     };
                     draw_insertion_bar(
                         rt,
-                        &brush,
+                        brush,
                         theme.accent,
                         x,
                         tile.rect.top + 6.0,
@@ -674,40 +686,26 @@ impl Renderer {
             } else {
                 &theme.scrollbar_thumb
             });
-            rt.FillRoundedRectangle(&rrect(thumb, 3.0), &brush);
-        }
-
-        // External file drop highlight overlay
-        if view.external_drop_active {
-            let inset = RectF::new(
-                layout.grid_viewport.left + 12.0,
-                layout.grid_viewport.top + 8.0,
-                layout.grid_viewport.right - 12.0,
-                layout.grid_viewport.bottom - 8.0,
-            );
-            brush.SetColor(&theme.drop_overlay_bg);
-            rt.FillRoundedRectangle(&rrect(inset, 12.0), &brush);
-            brush.SetColor(&theme.accent);
-            rt.DrawRoundedRectangle(&rrect(inset, 12.0), &brush, 2.0, self.dashed_stroke.as_ref());
+            rt.FillRoundedRectangle(&rrect(thumb, 3.0), brush);
         }
 
         rt.PopAxisAlignedClip();
 
         // 5. Footer Action Bar
         brush.SetColor(&theme.header_bg);
-        rt.FillRectangle(&d2d_rect(layout.footer_rect), &brush);
+        rt.FillRectangle(&d2d_rect(layout.footer_rect), brush);
         brush.SetColor(&theme.border);
         rt.DrawLine(
             pt(0.0, layout.footer_rect.top + 0.5),
             pt(layout.width, layout.footer_rect.top + 0.5),
-            &brush,
+            brush,
             1.0,
             None,
         );
 
         draw_footer_button(
             rt,
-            &brush,
+            brush,
             theme,
             &self.fmt_button,
             layout.import_files_btn,
@@ -717,7 +715,7 @@ impl Renderer {
         );
         draw_footer_button(
             rt,
-            &brush,
+            brush,
             theme,
             &self.fmt_button,
             layout.import_folder_btn,
@@ -733,7 +731,7 @@ impl Renderer {
         };
         draw_footer_button(
             rt,
-            &brush,
+            brush,
             theme,
             &self.fmt_button,
             layout.cleanup_btn,
@@ -778,7 +776,7 @@ impl Renderer {
         } else {
             &theme.text_muted
         });
-        draw_text(rt, &right_text, &self.fmt_small_right, layout.status_rect, &brush);
+        draw_text(rt, &right_text, &self.fmt_small_right, layout.status_rect, brush);
     }
 
     unsafe fn draw_empty_state(
@@ -897,18 +895,42 @@ unsafe fn draw_text(
     rect: RectF,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
+    if text.is_empty() {
         return;
     }
-    rt.DrawText(
-        &wide,
-        fmt,
-        &d2d_rect(rect),
-        brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-    );
+    // Zero-allocation stack fast path for normal labels & status text
+    let mut stack_buf = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in text.encode_utf16() {
+        if len < stack_buf.len() {
+            stack_buf[len] = unit;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        rt.DrawText(
+            &stack_buf[..len],
+            fmt,
+            &d2d_rect(rect),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        rt.DrawText(
+            &wide,
+            fmt,
+            &d2d_rect(rect),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
 }
 
 fn d2d_rect(r: RectF) -> D2D_RECT_F {
@@ -939,7 +961,6 @@ unsafe fn draw_icon_button(
     rect: RectF,
     hovered: bool,
     active: bool,
-    bordered: bool,
 ) {
     let rr = rrect(rect, 7.0);
     if active {
@@ -950,9 +971,6 @@ unsafe fn draw_icon_button(
     } else if hovered {
         brush.SetColor(&theme.surface_subtle);
         rt.FillRoundedRectangle(&rr, brush);
-    } else if bordered {
-        brush.SetColor(&theme.border);
-        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
     }
 }
 

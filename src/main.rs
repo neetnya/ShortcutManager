@@ -13,7 +13,9 @@ use windows::Win32::UI::HiDpi::{
 };
 
 use crate::model::AppState;
-use crate::storage::{load_config, load_settings, save_config, PathResolver, PortableStore};
+use crate::storage::{
+    is_dir_writable, load_config, load_settings, save_config, PathResolver, PortableStore,
+};
 use crate::ui::main_window::MainWindow;
 use crate::ui::renderer::Renderer;
 use crate::win32::icons::extract_icon_sync;
@@ -45,8 +47,9 @@ fn main() {
     };
 
     let resolver = PathResolver::from_current_exe();
-    let mut config_store = PortableStore::new(resolver.base_dir(), "config.json");
-    let settings_store = PortableStore::new(resolver.base_dir(), "settings.json");
+    let writable = is_dir_writable(resolver.base_dir());
+    let mut config_store = PortableStore::with_writability(resolver.base_dir(), "config.json", writable);
+    let settings_store = PortableStore::with_writability(resolver.base_dir(), "settings.json", writable);
 
     let settings = load_settings(&settings_store);
     let groups = load_config(&config_store);

@@ -939,7 +939,6 @@ impl MainWindow {
                 DragMode::DraggingTab { group_idx } => Some(group_idx),
                 _ => None,
             },
-            external_drop_active: false,
             search_focused: self.search_focused,
             renaming_tile: match self.rename_target {
                 RenameTarget::Tile(i) => Some(i),
@@ -1747,6 +1746,7 @@ impl MainWindow {
             }
 
             WM_APP_ICON_READY => {
+                self.icons.ack_notify();
                 if !self.in_tray {
                     self.invalidate();
                 }

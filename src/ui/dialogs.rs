@@ -68,6 +68,7 @@ pub struct PathEditResult {
 struct DialogD2D {
     d2d: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
     fmt_section: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
     fmt_muted: IDWriteTextFormat,
@@ -104,6 +105,7 @@ impl DialogD2D {
             Ok(Self {
                 d2d,
                 target: None,
+                brush: None,
                 fmt_section: mk(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 fmt_body: mk(12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 fmt_muted: mk(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -114,9 +116,18 @@ impl DialogD2D {
         }
     }
 
-    fn ensure_target(&mut self, hwnd: HWND, dpi: f32) -> windows::core::Result<ID2D1RenderTarget> {
-        if let Some(rt) = &self.target {
-            return Ok(rt.clone().into());
+    fn discard(&mut self) {
+        self.brush = None;
+        self.target = None;
+    }
+
+    fn ensure_target(
+        &mut self,
+        hwnd: HWND,
+        dpi: f32,
+    ) -> windows::core::Result<(ID2D1RenderTarget, ID2D1SolidColorBrush)> {
+        if let (Some(rt), Some(b)) = (&self.target, &self.brush) {
+            return Ok((rt.clone().into(), b.clone()));
         }
         unsafe {
             let mut rc = RECT::default();
@@ -141,8 +152,18 @@ impl DialogD2D {
             let rt = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            self.brush = Some(brush.clone());
             self.target = Some(rt.clone());
-            Ok(rt.into())
+            Ok((rt.into(), brush))
         }
     }
 }
@@ -175,18 +196,41 @@ unsafe fn draw_text(
     rect: RectF,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
+    if text.is_empty() {
         return;
     }
-    rt.DrawText(
-        &wide,
-        fmt,
-        &d2d_rect(rect),
-        brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        DWRITE_MEASURING_MODE_NATURAL,
-    );
+    let mut stack_buf = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in text.encode_utf16() {
+        if len < stack_buf.len() {
+            stack_buf[len] = unit;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        rt.DrawText(
+            &stack_buf[..len],
+            fmt,
+            &d2d_rect(rect),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        rt.DrawText(
+            &wide,
+            fmt,
+            &d2d_rect(rect),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
 }
 
 unsafe fn create_ui_font(dpi: f32, pt_size: f32) -> HFONT {
@@ -589,6 +633,7 @@ struct SettingsWindowState {
 
 unsafe fn draw_settings_scene(
     rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
     d2d: &DialogD2D,
     lay: &SettingsLayout,
     draft: &AppSettings,
@@ -596,25 +641,21 @@ unsafe fn draw_settings_scene(
     capturing_hotkey: bool,
 ) {
     let theme = Theme::for_mode(draft.theme);
-    let Ok(brush) = rt.CreateSolidColorBrush(&theme.bg, None) else {
-        return;
-    };
-
     rt.Clear(Some(&theme.bg));
 
     // Card 1: Close behavior
-    draw_card(rt, &brush, &theme, lay.card_close);
+    draw_card(rt, brush, &theme, lay.card_close);
     brush.SetColor(&theme.text_primary);
     draw_text(
         rt,
         "关闭按钮行为",
         &d2d.fmt_section,
         RectF::from_xywh(lay.card_close.left + 14.0, lay.card_close.top + 8.0, 200.0, 22.0),
-        &brush,
+        brush,
     );
     draw_radio_row(
         rt,
-        &brush,
+        brush,
         &theme,
         &d2d.fmt_body,
         lay.row_close_tray,
@@ -624,7 +665,7 @@ unsafe fn draw_settings_scene(
     );
     draw_radio_row(
         rt,
-        &brush,
+        brush,
         &theme,
         &d2d.fmt_body,
         lay.row_close_exit,
@@ -634,14 +675,14 @@ unsafe fn draw_settings_scene(
     );
 
     // Card 2: Global hotkey
-    draw_card(rt, &brush, &theme, lay.card_hotkey);
+    draw_card(rt, brush, &theme, lay.card_hotkey);
     brush.SetColor(&theme.text_primary);
     draw_text(
         rt,
         "全局唤起快捷键",
         &d2d.fmt_section,
         RectF::from_xywh(lay.card_hotkey.left + 14.0, lay.card_hotkey.top + 8.0, 160.0, 20.0),
-        &brush,
+        brush,
     );
     brush.SetColor(&theme.text_muted);
     draw_text(
@@ -649,36 +690,36 @@ unsafe fn draw_settings_scene(
         "在任意程序中按下该组合键即可唤起窗口",
         &d2d.fmt_muted,
         RectF::from_xywh(lay.card_hotkey.left + 14.0, lay.card_hotkey.top + 27.0, 360.0, 18.0),
-        &brush,
+        brush,
     );
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.mod_alt, "Alt", draft.hotkey_modifiers & MOD_ALT != 0, hover == SettingsHit::ModAlt);
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.mod_ctrl, "Ctrl", draft.hotkey_modifiers & MOD_CONTROL != 0, hover == SettingsHit::ModCtrl);
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.mod_shift, "Shift", draft.hotkey_modifiers & MOD_SHIFT != 0, hover == SettingsHit::ModShift);
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.mod_win, "Win", draft.hotkey_modifiers & MOD_WIN != 0, hover == SettingsHit::ModWin);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.mod_alt, "Alt", draft.hotkey_modifiers & MOD_ALT != 0, hover == SettingsHit::ModAlt);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.mod_ctrl, "Ctrl", draft.hotkey_modifiers & MOD_CONTROL != 0, hover == SettingsHit::ModCtrl);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.mod_shift, "Shift", draft.hotkey_modifiers & MOD_SHIFT != 0, hover == SettingsHit::ModShift);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.mod_win, "Win", draft.hotkey_modifiers & MOD_WIN != 0, hover == SettingsHit::ModWin);
 
     let hk_rr = rrect(lay.hotkey_box, 7.0);
     if capturing_hotkey {
         brush.SetColor(&theme.accent_soft);
-        rt.FillRoundedRectangle(&hk_rr, &brush);
+        rt.FillRoundedRectangle(&hk_rr, brush);
         brush.SetColor(&theme.accent);
-        rt.DrawRoundedRectangle(&hk_rr, &brush, 1.5, None);
+        rt.DrawRoundedRectangle(&hk_rr, brush, 1.5, None);
         brush.SetColor(&theme.accent);
         draw_text(
             rt,
             "请按下任意主键（Esc 取消）...",
             &d2d.fmt_body,
             RectF::new(lay.hotkey_box.left + 10.0, lay.hotkey_box.top, lay.hotkey_box.right - 10.0, lay.hotkey_box.bottom),
-            &brush,
+            brush,
         );
     } else {
         brush.SetColor(&theme.bg);
-        rt.FillRoundedRectangle(&hk_rr, &brush);
+        rt.FillRoundedRectangle(&hk_rr, brush);
         brush.SetColor(if hover == SettingsHit::HotkeyBox {
             &theme.accent_border
         } else {
             &theme.border
         });
-        rt.DrawRoundedRectangle(&hk_rr, &brush, 1.0, None);
+        rt.DrawRoundedRectangle(&hk_rr, brush, 1.0, None);
         let hk_str = format_hotkey(draft.hotkey_modifiers, draft.hotkey_key);
         brush.SetColor(&theme.text_primary);
         draw_text(
@@ -686,7 +727,7 @@ unsafe fn draw_settings_scene(
             &hk_str,
             &d2d.fmt_section,
             RectF::new(lay.hotkey_box.left + 10.0, lay.hotkey_box.top, lay.hotkey_box.right - 90.0, lay.hotkey_box.bottom),
-            &brush,
+            brush,
         );
         brush.SetColor(&theme.text_muted);
         draw_text(
@@ -694,41 +735,41 @@ unsafe fn draw_settings_scene(
             "点击修改主键",
             &d2d.fmt_muted_right,
             RectF::new(lay.hotkey_box.right - 96.0, lay.hotkey_box.top, lay.hotkey_box.right - 10.0, lay.hotkey_box.bottom),
-            &brush,
+            brush,
         );
     }
 
     // Card 3: Startup & Window behavior
-    draw_card(rt, &brush, &theme, lay.card_behavior);
+    draw_card(rt, brush, &theme, lay.card_behavior);
     brush.SetColor(&theme.text_primary);
     draw_text(
         rt,
         "启动与窗口行为",
         &d2d.fmt_section,
         RectF::from_xywh(lay.card_behavior.left + 14.0, lay.card_behavior.top + 8.0, 200.0, 22.0),
-        &brush,
+        brush,
     );
-    draw_toggle_row(rt, &brush, &theme, &d2d.fmt_body, lay.row_autostart, "开机自动启动", draft.auto_start, hover == SettingsHit::AutoStart);
-    draw_toggle_row(rt, &brush, &theme, &d2d.fmt_body, lay.row_start_min, "启动后最小化到托盘（后台运行）", draft.start_minimized, hover == SettingsHit::StartMinimized);
-    draw_toggle_row(rt, &brush, &theme, &d2d.fmt_body, lay.row_keep_front, "打开条目后短暂置顶 4 秒（方便连开）", draft.keep_front_after_open, hover == SettingsHit::KeepFront);
-    draw_toggle_row(rt, &brush, &theme, &d2d.fmt_body, lay.row_always_top, "窗口始终置顶", draft.always_on_top, hover == SettingsHit::AlwaysOnTop);
+    draw_toggle_row(rt, brush, &theme, &d2d.fmt_body, lay.row_autostart, "开机自动启动", draft.auto_start, hover == SettingsHit::AutoStart);
+    draw_toggle_row(rt, brush, &theme, &d2d.fmt_body, lay.row_start_min, "启动后最小化到托盘（后台运行）", draft.start_minimized, hover == SettingsHit::StartMinimized);
+    draw_toggle_row(rt, brush, &theme, &d2d.fmt_body, lay.row_keep_front, "打开条目后短暂置顶 4 秒（方便连开）", draft.keep_front_after_open, hover == SettingsHit::KeepFront);
+    draw_toggle_row(rt, brush, &theme, &d2d.fmt_body, lay.row_always_top, "窗口始终置顶", draft.always_on_top, hover == SettingsHit::AlwaysOnTop);
 
     // Card 4: Theme
-    draw_card(rt, &brush, &theme, lay.card_theme);
+    draw_card(rt, brush, &theme, lay.card_theme);
     brush.SetColor(&theme.text_primary);
     draw_text(
         rt,
         "外观主题",
         &d2d.fmt_section,
         RectF::from_xywh(lay.card_theme.left + 14.0, lay.card_theme.top + 8.0, 200.0, 22.0),
-        &brush,
+        brush,
     );
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.btn_light, "浅色主题 (Light)", draft.theme == ThemeMode::Light, hover == SettingsHit::ThemeLight);
-    draw_pill_chip(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.btn_dark, "深色主题 (Dark)", draft.theme == ThemeMode::Dark, hover == SettingsHit::ThemeDark);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.btn_light, "浅色主题 (Light)", draft.theme == ThemeMode::Light, hover == SettingsHit::ThemeLight);
+    draw_pill_chip(rt, brush, &theme, &d2d.fmt_btn_bold, lay.btn_dark, "深色主题 (Dark)", draft.theme == ThemeMode::Dark, hover == SettingsHit::ThemeDark);
 
     // Footer buttons
-    draw_button(rt, &brush, &theme, &d2d.fmt_btn_bold, lay.btn_save, "保存", true, hover == SettingsHit::SaveBtn);
-    draw_button(rt, &brush, &theme, &d2d.fmt_btn, lay.btn_cancel, "取消", false, hover == SettingsHit::CancelBtn);
+    draw_button(rt, brush, &theme, &d2d.fmt_btn_bold, lay.btn_save, "保存", true, hover == SettingsHit::SaveBtn);
+    draw_button(rt, brush, &theme, &d2d.fmt_btn, lay.btn_cancel, "取消", false, hover == SettingsHit::CancelBtn);
 }
 
 pub fn show_settings_dialog(
@@ -855,11 +896,11 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let dpi = st.dpi;
-            if let Ok(rt) = st.d2d.ensure_target(hwnd, dpi) {
+            if let Ok((rt, brush)) = st.d2d.ensure_target(hwnd, dpi) {
                 rt.BeginDraw();
-                draw_settings_scene(&rt, &st.d2d, &st.layout, &st.draft, st.hover, st.capturing_hotkey);
+                draw_settings_scene(&rt, &brush, &st.d2d, &st.layout, &st.draft, st.hover, st.capturing_hotkey);
                 if rt.EndDraw(None, None).is_err() {
-                    st.d2d.target = None;
+                    st.d2d.discard();
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -969,7 +1010,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 96.0 {
                 st.dpi = new_dpi;
-                st.d2d.target = None;
+                st.d2d.discard();
                 let suggested = *(lparam.0 as *const RECT);
                 drop(st);
                 let _ = SetWindowPos(
@@ -1440,59 +1481,58 @@ unsafe extern "system" fn path_dlg_proc(
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let dpi = st.dpi;
-            if let Ok(rt) = st.d2d.ensure_target(hwnd, dpi) {
+            if let Ok((rt, brush)) = st.d2d.ensure_target(hwnd, dpi) {
                 rt.BeginDraw();
                 let theme = &st.theme;
-                if let Ok(brush) = rt.CreateSolidColorBrush(&theme.bg, None) {
-                    rt.Clear(Some(&theme.bg));
-                    draw_card(&rt, &brush, theme, st.layout.card);
+                rt.Clear(Some(&theme.bg));
+                draw_card(&rt, &brush, theme, st.layout.card);
 
-                    let draw_field_label = |text: &str, y: f32| {
-                        brush.SetColor(&theme.text_secondary);
-                        draw_text(
-                            &rt,
-                            text,
-                            &st.d2d.fmt_muted,
-                            RectF::from_xywh(st.layout.card.left + 14.0, y, 360.0, 20.0),
-                            &brush,
-                        );
-                    };
+                let draw_field_label = |text: &str, y: f32| {
+                    brush.SetColor(&theme.text_secondary);
+                    draw_text(
+                        &rt,
+                        text,
+                        &st.d2d.fmt_muted,
+                        RectF::from_xywh(st.layout.card.left + 14.0, y, 360.0, 20.0),
+                        &brush,
+                    );
+                };
 
-                    let draw_input_frame = |r: RectF| {
-                        let rr = rrect(r, 6.0);
-                        brush.SetColor(&theme.surface);
-                        rt.FillRoundedRectangle(&rr, &brush);
-                        brush.SetColor(&theme.border_strong);
-                        rt.DrawRoundedRectangle(&rr, &brush, 1.0, None);
-                    };
+                let draw_input_frame = |r: RectF| {
+                    let rr = rrect(r, 6.0);
+                    brush.SetColor(&theme.surface);
+                    rt.FillRoundedRectangle(&rr, &brush);
+                    brush.SetColor(&theme.border_strong);
+                    rt.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                };
 
-                    draw_field_label("显示名称（留空则使用默认文件名）", st.layout.card.top + 12.0);
-                    draw_input_frame(st.layout.name_pill);
+                draw_field_label("显示名称（留空则使用默认文件名）", st.layout.card.top + 12.0);
+                draw_input_frame(st.layout.name_pill);
 
-                    draw_field_label("目标路径（文件或文件夹）", st.layout.card.top + 74.0);
-                    draw_input_frame(st.layout.path_pill);
-                    draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_file, "文件...", false, st.hover == PathHit::BrowseFile);
-                    draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_dir, "文件夹...", false, st.hover == PathHit::BrowseDir);
+                draw_field_label("目标路径（文件或文件夹）", st.layout.card.top + 74.0);
+                draw_input_frame(st.layout.path_pill);
+                draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_file, "文件...", false, st.hover == PathHit::BrowseFile);
+                draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_dir, "文件夹...", false, st.hover == PathHit::BrowseDir);
 
-                    draw_field_label("启动参数（可选）", st.layout.card.top + 134.0);
-                    draw_input_frame(st.layout.args_pill);
+                draw_field_label("启动参数（可选）", st.layout.card.top + 134.0);
+                draw_input_frame(st.layout.args_pill);
 
-                    if let Some(err) = st.error_text {
-                        brush.SetColor(&theme.warning);
-                        draw_text(
-                            &rt,
-                            err,
-                            &st.d2d.fmt_muted,
-                            RectF::from_xywh(16.0, st.layout.btn_ok.top, 240.0, 32.0),
-                            &brush,
-                        );
-                    }
-
-                    draw_button(&rt, &brush, theme, &st.d2d.fmt_btn_bold, st.layout.btn_ok, "确定", true, st.hover == PathHit::OkBtn);
-                    draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_cancel, "取消", false, st.hover == PathHit::CancelBtn);
+                if let Some(err) = st.error_text {
+                    brush.SetColor(&theme.warning);
+                    draw_text(
+                        &rt,
+                        err,
+                        &st.d2d.fmt_muted,
+                        RectF::from_xywh(16.0, st.layout.btn_ok.top, 240.0, 32.0),
+                        &brush,
+                    );
                 }
+
+                draw_button(&rt, &brush, theme, &st.d2d.fmt_btn_bold, st.layout.btn_ok, "确定", true, st.hover == PathHit::OkBtn);
+                draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_cancel, "取消", false, st.hover == PathHit::CancelBtn);
+
                 if rt.EndDraw(None, None).is_err() {
-                    st.d2d.target = None;
+                    st.d2d.discard();
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -1503,7 +1543,7 @@ unsafe extern "system" fn path_dlg_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 96.0 {
                 st.dpi = new_dpi;
-                st.d2d.target = None;
+                st.d2d.discard();
                 let new_font = create_ui_font(new_dpi, 9.5);
                 let old_font = st.edit_font;
                 st.edit_font = new_font;

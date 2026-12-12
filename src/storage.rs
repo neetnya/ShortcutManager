@@ -166,9 +166,15 @@ pub struct PortableStore {
 }
 
 impl PortableStore {
+    #[cfg(test)]
     pub fn new(base_dir: &Path, file_name: &str) -> Self {
+        Self::with_writability(base_dir, file_name, can_write_dir(base_dir))
+    }
+
+    /// Creates a store using a pre-checked directory writability result (avoids duplicate disk probes).
+    pub fn with_writability(base_dir: &Path, file_name: &str, dir_writable: bool) -> Self {
         let portable_path = base_dir.join(file_name);
-        if can_write_dir(base_dir) {
+        if dir_writable {
             Self {
                 file_name: file_name.to_string(),
                 file_path: portable_path,
@@ -275,6 +281,10 @@ fn roaming_path(file_name: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     appdata.join("ShortcutManager").join(file_name)
+}
+
+pub fn is_dir_writable(dir: &Path) -> bool {
+    can_write_dir(dir)
 }
 
 fn can_write_dir(dir: &Path) -> bool {

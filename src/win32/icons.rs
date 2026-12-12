@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -36,10 +37,14 @@ struct IconRequest {
     notify_hwnd: isize,
 }
 
-/// Asynchronous single-STA-thread Windows Shell icon extractor with in-memory BGRA cache.
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+/// Asynchronous single-STA-thread Windows Shell icon extractor with bounded BGRA cache
+/// and coalesced UI wakeup notifications.
 pub struct IconService {
     cache: Arc<Mutex<HashMap<String, Option<IconBitmapData>>>>,
     pending: Arc<Mutex<HashSet<String>>>,
+    notify_pending: Arc<AtomicBool>,
     tx: Sender<IconRequest>,
 }
 
@@ -48,10 +53,12 @@ impl IconService {
         let cache: Arc<Mutex<HashMap<String, Option<IconBitmapData>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let notify_pending = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<IconRequest>();
 
         let cache_bg = Arc::clone(&cache);
         let pending_bg = Arc::clone(&pending);
+        let notify_bg = Arc::clone(&notify_pending);
 
         std::thread::Builder::new()
             .name("sm-icon-worker".into())
@@ -65,13 +72,17 @@ impl IconService {
                     if !already {
                         let bmp = extract_icon_sync(&req.path, req.is_directory, req.pixel_size);
                         if let Ok(mut map) = cache_bg.lock() {
+                            if map.len() >= MAX_ICON_CACHE_ENTRIES {
+                                map.clear();
+                            }
                             map.insert(req.key.clone(), bmp);
                         }
                     }
                     if let Ok(mut p) = pending_bg.lock() {
                         p.remove(&req.key);
                     }
-                    if req.notify_hwnd != 0 {
+                    // Coalesce WM_APP_ICON_READY so burst loads don't trigger N redundant full repaints
+                    if req.notify_hwnd != 0 && !notify_bg.swap(true, Ordering::AcqRel) {
                         let _ = PostMessageW(
                             HWND(req.notify_hwnd as *mut _),
                             WM_APP_ICON_READY,
@@ -86,7 +97,17 @@ impl IconService {
             })
             .expect("failed to start icon worker thread");
 
-        Self { cache, pending, tx }
+        Self {
+            cache,
+            pending,
+            notify_pending,
+            tx,
+        }
+    }
+
+    /// Clears the coalescing flag when the UI thread handles `WM_APP_ICON_READY`.
+    pub fn ack_notify(&self) {
+        self.notify_pending.store(false, Ordering::Release);
     }
 
     pub fn cache_key(path: &str, is_directory: bool, pixel_size: u32) -> String {
@@ -137,13 +158,28 @@ impl IconService {
     }
 }
 
+fn has_embedded_icon_ext(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(false, |ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("ico")
+                || ext.eq_ignore_ascii_case("cpl")
+                || ext.eq_ignore_ascii_case("scr")
+        })
+}
+
 /// Synchronously extracts a Windows Shell icon as premultiplied BGRA32 (used by worker & selftest).
 pub fn extract_icon_sync(path: &str, is_directory: bool, pixel_size: u32) -> Option<IconBitmapData> {
     let size = pixel_size.clamp(32, 256);
 
-    // 1. Try high-resolution DPI-exact extraction directly from PE/ICO resources
-    if let Some(bmp) = extract_at_dpi(path, size) {
-        return Some(bmp);
+    // 1. Only probe PE/ICO resources on files that can actually embed icons (skip folders & docs)
+    if !is_directory && has_embedded_icon_ext(path) {
+        if let Some(bmp) = extract_at_dpi(path, size) {
+            return Some(bmp);
+        }
     }
 
     // 2. Try 48x48 Extra-Large Shell image list (crisp folders & file associations)
@@ -214,7 +250,6 @@ pub fn extract_icon_sync(path: &str, is_directory: bool, pixel_size: u32) -> Opt
 fn extract_at_dpi(path: &str, size: u32) -> Option<IconBitmapData> {
     let wide = to_wide_null(path);
     let mut large = HICON::default();
-    let mut small = HICON::default();
     let packed = size | (size << 16);
 
     unsafe {
@@ -223,12 +258,9 @@ fn extract_at_dpi(path: &str, size: u32) -> Option<IconBitmapData> {
             0,
             0,
             Some(&mut large),
-            Some(&mut small),
+            None,
             packed,
         );
-        if !small.is_invalid() {
-            let _ = DestroyIcon(small);
-        }
         if hr.is_err() || large.is_invalid() {
             return None;
         }
