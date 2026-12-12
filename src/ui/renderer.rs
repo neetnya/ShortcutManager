@@ -34,7 +34,7 @@ use crate::ui::theme::Theme;
 use crate::win32::hotkey::format_hotkey;
 use crate::win32::icons::{IconBitmapData, IconService};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragIndicator {
     Tile { item_idx: usize, insert_after: bool },
     Tab { group_idx: usize, insert_after: bool },
@@ -661,9 +661,9 @@ impl Renderer {
             {
                 if let Some(tile) = layout.tile_rect_for(item_idx) {
                     let x = if insert_after {
-                        tile.rect.right + 5.0
+                        tile.rect.right + 4.0
                     } else {
-                        tile.rect.left - 5.0
+                        tile.rect.left - 4.0
                     };
                     draw_insertion_bar(
                         rt,

@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::model::{AppSettings, AppState, ThemeMode};
 use crate::storage::{save_config, save_settings, PathResolver, PortableStore};
 use crate::ui::dialogs::{show_path_edit_dialog, show_settings_dialog};
-use crate::ui::layout::{compute_layout, HitTarget, RectF, UiLayout};
+use crate::ui::layout::{compute_layout, HitTarget, RectF, UiLayout, TILE_GAP};
 use crate::ui::renderer::{DragIndicator, RenderViewState, Renderer};
 use crate::ui::theme::Theme;
 use crate::win32::autostart;
@@ -1288,10 +1288,18 @@ impl MainWindow {
                 // Guard against ghost drags when LMB was released outside client area
                 let lmb_down = (wparam.0 & MK_LBUTTON.0 as usize) != 0;
                 if !matches!(self.drag_mode, DragMode::None) && !lmb_down {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                    let had_capture = matches!(
+                        self.drag_mode,
+                        DragMode::DraggingTile { .. }
+                            | DragMode::DraggingTab { .. }
+                            | DragMode::Scrollbar { .. }
+                    );
                     self.cancel_active_drag();
+                    if had_capture {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
                     return (Some(LRESULT(0)), DeferredAction::None);
                 }
 
@@ -1325,24 +1333,18 @@ impl MainWindow {
                             unsafe {
                                 SetCapture(self.hwnd);
                             }
+                            self.drag_indicator =
+                                compute_tile_drag_indicator(&self.layout, item_idx, x, y);
+                            self.invalidate();
+                            return (Some(LRESULT(0)), DeferredAction::None);
                         }
                     }
                     DragMode::DraggingTile { item_idx } => {
-                        let mut indicator = None;
-                        if self.layout.grid_viewport.contains(x, y) {
-                            for tile in &self.layout.tiles {
-                                if tile.rect.contains(x, y) && tile.item_idx != item_idx {
-                                    let after = x >= tile.rect.center_x();
-                                    indicator = Some(DragIndicator::Tile {
-                                        item_idx: tile.item_idx,
-                                        insert_after: after,
-                                    });
-                                    break;
-                                }
-                            }
+                        let indicator = compute_tile_drag_indicator(&self.layout, item_idx, x, y);
+                        if self.drag_indicator != indicator {
+                            self.drag_indicator = indicator;
+                            self.invalidate();
                         }
-                        self.drag_indicator = indicator;
-                        self.invalidate();
                         return (Some(LRESULT(0)), DeferredAction::None);
                     }
                     DragMode::PendingTab {
@@ -1355,37 +1357,18 @@ impl MainWindow {
                             unsafe {
                                 SetCapture(self.hwnd);
                             }
+                            self.drag_indicator =
+                                compute_tab_drag_indicator(&self.layout, group_idx, x, y);
+                            self.invalidate();
+                            return (Some(LRESULT(0)), DeferredAction::None);
                         }
                     }
                     DragMode::DraggingTab { group_idx } => {
-                        let mut indicator = None;
-                        if self.layout.tab_viewport.contains(x, y) && !self.layout.tabs.is_empty() {
-                            if let Some(last) = self.layout.tabs.last() {
-                                if x > last.rect.right + 4.0 {
-                                    indicator = Some(DragIndicator::TabEnd);
-                                } else {
-                                    // Pick nearest tab slot (handles inter-tab 6px gaps smoothly without snapping to TabEnd)
-                                    let mut best: Option<(usize, f32, bool)> = None;
-                                    for tab in &self.layout.tabs {
-                                        let dist = (x - tab.rect.center_x()).abs();
-                                        let after = x >= tab.rect.center_x();
-                                        if best.map_or(true, |(_, bd, _)| dist < bd) {
-                                            best = Some((tab.group_idx, dist, after));
-                                        }
-                                    }
-                                    if let Some((target_idx, _, after)) = best {
-                                        if target_idx != group_idx {
-                                            indicator = Some(DragIndicator::Tab {
-                                                group_idx: target_idx,
-                                                insert_after: after,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                        let indicator = compute_tab_drag_indicator(&self.layout, group_idx, x, y);
+                        if self.drag_indicator != indicator {
+                            self.drag_indicator = indicator;
+                            self.invalidate();
                         }
-                        self.drag_indicator = indicator;
-                        self.invalidate();
                         return (Some(LRESULT(0)), DeferredAction::None);
                     }
                     DragMode::None => {}
@@ -1511,49 +1494,46 @@ impl MainWindow {
             }
 
             WM_LBUTTONUP => {
+                let x = self.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
+                let y = self.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+
                 if self.tab_scroll_dir != 0.0 {
+                    self.tab_scroll_dir = 0.0;
                     unsafe {
                         let _ = KillTimer(self.hwnd, TIMER_TAB_SCROLL);
                         let _ = ReleaseCapture();
                     }
-                    self.tab_scroll_dir = 0.0;
-                }
-
-                // Guard against ghost drags when LMB was released outside client area
-                let lmb_down = (wparam.0 & MK_LBUTTON.0 as usize) != 0;
-                if !matches!(self.drag_mode, DragMode::None) && !lmb_down {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                    self.cancel_active_drag();
-                    return (Some(LRESULT(0)), DeferredAction::None);
                 }
 
                 match self.drag_mode {
                     DragMode::DraggingTile { item_idx } => {
+                        let indicator = compute_tile_drag_indicator(&self.layout, item_idx, x, y);
+                        self.drag_mode = DragMode::None;
+                        self.drag_indicator = None;
                         unsafe {
                             let _ = ReleaseCapture();
                         }
                         if let Some(DragIndicator::Tile {
                             item_idx: target,
                             insert_after,
-                        }) = self.drag_indicator
+                        }) = indicator
                         {
                             if self.state.reorder_item(item_idx, target, insert_after) {
                                 self.save_config_now();
                                 self.set_status("已调整排序");
                             }
                         }
-                        self.drag_mode = DragMode::None;
-                        self.drag_indicator = None;
                         self.relayout();
                         self.invalidate();
                     }
                     DragMode::DraggingTab { group_idx } => {
+                        let indicator = compute_tab_drag_indicator(&self.layout, group_idx, x, y);
+                        self.drag_mode = DragMode::None;
+                        self.drag_indicator = None;
                         unsafe {
                             let _ = ReleaseCapture();
                         }
-                        let moved = match self.drag_indicator {
+                        let moved = match indicator {
                             Some(DragIndicator::Tab {
                                 group_idx: target,
                                 insert_after,
@@ -1565,16 +1545,14 @@ impl MainWindow {
                             self.save_config_now();
                             self.set_status("已调整分组顺序");
                         }
-                        self.drag_mode = DragMode::None;
-                        self.drag_indicator = None;
                         self.relayout();
                         self.invalidate();
                     }
                     DragMode::Scrollbar { .. } => {
+                        self.drag_mode = DragMode::None;
                         unsafe {
                             let _ = ReleaseCapture();
                         }
-                        self.drag_mode = DragMode::None;
                     }
                     _ => {
                         self.drag_mode = DragMode::None;
@@ -1905,6 +1883,114 @@ impl MainWindow {
         self.relayout();
         self.invalidate();
     }
+}
+
+fn would_move_position(from: usize, target: usize, insert_after: bool) -> bool {
+    if from == target {
+        return false;
+    }
+    let mut to = if target > from { target - 1 } else { target };
+    if insert_after {
+        to += 1;
+    }
+    to != from
+}
+
+pub(crate) fn compute_tile_drag_indicator(
+    layout: &UiLayout,
+    dragging_idx: usize,
+    x: f32,
+    y: f32,
+) -> Option<DragIndicator> {
+    if !layout.grid_viewport.contains(x, y) || layout.tiles.is_empty() {
+        return None;
+    }
+
+    let row_pad = TILE_GAP * 0.5;
+    let mut best: Option<(usize, f32, bool)> = None;
+    for tile in &layout.tiles {
+        if tile.rect.bottom <= layout.grid_viewport.top
+            || tile.rect.top >= layout.grid_viewport.bottom
+        {
+            continue;
+        }
+        if y >= tile.rect.top - row_pad && y <= tile.rect.bottom + row_pad {
+            let dist = (x - tile.rect.center_x()).abs();
+            let after = x >= tile.rect.center_x();
+            if best.map_or(true, |(_, bd, _)| dist < bd) {
+                best = Some((tile.item_idx, dist, after));
+            }
+        }
+    }
+
+    if let Some((target_idx, _, after)) = best {
+        if would_move_position(dragging_idx, target_idx, after) {
+            return Some(DragIndicator::Tile {
+                item_idx: target_idx,
+                insert_after: after,
+            });
+        }
+        return None;
+    }
+
+    // Below the last row inside grid_viewport: allow dropping at the end of the list
+    if let Some(last) = layout.tiles.last() {
+        if y > last.rect.bottom + row_pad
+            && last.rect.bottom > layout.grid_viewport.top
+            && last.rect.top < layout.grid_viewport.bottom
+            && would_move_position(dragging_idx, last.item_idx, true)
+        {
+            return Some(DragIndicator::Tile {
+                item_idx: last.item_idx,
+                insert_after: true,
+            });
+        }
+    }
+
+    None
+}
+
+pub(crate) fn compute_tab_drag_indicator(
+    layout: &UiLayout,
+    dragging_group_idx: usize,
+    x: f32,
+    y: f32,
+) -> Option<DragIndicator> {
+    if !layout.tab_viewport.contains(x, y) || layout.tabs.is_empty() {
+        return None;
+    }
+
+    if let Some(last) = layout.tabs.last() {
+        if x > last.rect.right + 4.0 {
+            if dragging_group_idx + 1 < layout.tabs.len() {
+                return Some(DragIndicator::TabEnd);
+            }
+            return None;
+        }
+    }
+
+    let mut best: Option<(usize, f32, bool)> = None;
+    for tab in &layout.tabs {
+        if tab.rect.right <= layout.tab_viewport.left || tab.rect.left >= layout.tab_viewport.right
+        {
+            continue;
+        }
+        let dist = (x - tab.rect.center_x()).abs();
+        let after = x >= tab.rect.center_x();
+        if best.map_or(true, |(_, bd, _)| dist < bd) {
+            best = Some((tab.group_idx, dist, after));
+        }
+    }
+
+    if let Some((target_idx, _, after)) = best {
+        if would_move_position(dragging_group_idx, target_idx, after) {
+            return Some(DragIndicator::Tab {
+                group_idx: target_idx,
+                insert_after: after,
+            });
+        }
+    }
+    None
 }
 
 // ============================================================================

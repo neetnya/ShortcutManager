@@ -225,4 +225,103 @@ mod tests {
         assert_eq!(lay_640.hit_test(lay_640.pin_btn.center_x(), lay_640.pin_btn.center_y()), HitTarget::PinBtn);
         assert_eq!(lay_640.hit_test(lay_640.theme_btn.center_x(), lay_640.theme_btn.center_y()), HitTarget::ThemeBtn);
     }
+
+    #[test]
+    fn drag_indicator_handles_tiles_gaps_and_tabs() {
+        use crate::ui::main_window::{compute_tab_drag_indicator, compute_tile_drag_indicator};
+        use crate::ui::renderer::DragIndicator;
+
+        let mut g1 = ShortcutGroup::new("常用");
+        for name in ["A", "B", "C", "D", "E"] {
+            g1.items.push(ShortcutItem {
+                path: format!(r"C:\{}", name),
+                display_name: name.into(),
+                ..Default::default()
+            });
+        }
+        let g2 = ShortcutGroup::new("开发");
+        let g3 = ShortcutGroup::new("工具");
+        let st = AppState::new(vec![g1, g2, g3]);
+        // 520px width => 4 columns, so row 0 has [0,1,2,3], row 1 has [4]
+        let lay = compute_layout(520.0, 560.0, &st, 0.0, 0.0);
+        assert_eq!(lay.grid_cols, 4);
+
+        let t1 = &lay.tiles[1].rect;
+        let t2 = &lay.tiles[2].rect;
+        let t4 = &lay.tiles[4].rect;
+
+        // Dragging tile 0 to left half of tile 1 is a no-op -> None
+        assert_eq!(
+            compute_tile_drag_indicator(&lay, 0, t1.left + 4.0, t1.center_y()),
+            None
+        );
+        // Dragging tile 0 to right half of tile 1 -> insert after 1
+        assert_eq!(
+            compute_tile_drag_indicator(&lay, 0, t1.right - 4.0, t1.center_y()),
+            Some(DragIndicator::Tile {
+                item_idx: 1,
+                insert_after: true,
+            })
+        );
+        // Dragging tile 0 into the 8px gap between tile 1 and tile 2 must still resolve smoothly
+        let gap_mid_x = (t1.right + t2.left) * 0.5;
+        let gap_ind = compute_tile_drag_indicator(&lay, 0, gap_mid_x, t1.center_y());
+        assert!(matches!(
+            gap_ind,
+            Some(DragIndicator::Tile {
+                item_idx: 1,
+                insert_after: true
+            }) | Some(DragIndicator::Tile {
+                item_idx: 2,
+                insert_after: false
+            })
+        ));
+        // Dragging tile 0 to empty area below last row -> insert after last tile (4)
+        assert_eq!(
+            compute_tile_drag_indicator(&lay, 0, t4.center_x(), t4.bottom + 30.0),
+            Some(DragIndicator::Tile {
+                item_idx: 4,
+                insert_after: true,
+            })
+        );
+        // Dragging last tile (4) below last row is a no-op -> None
+        assert_eq!(
+            compute_tile_drag_indicator(&lay, 4, t4.center_x(), t4.bottom + 30.0),
+            None
+        );
+        // Outside grid viewport -> None
+        assert_eq!(
+            compute_tile_drag_indicator(&lay, 0, t1.center_x(), lay.header_rect.center_y()),
+            None
+        );
+
+        // Tabs: [0, 1, 2]
+        let tab1 = &lay.tabs[1].rect;
+        let tab2 = &lay.tabs[2].rect;
+        assert_eq!(
+            compute_tab_drag_indicator(&lay, 0, tab1.left + 4.0, tab1.center_y()),
+            None
+        );
+        assert_eq!(
+            compute_tab_drag_indicator(&lay, 0, tab1.right - 4.0, tab1.center_y()),
+            Some(DragIndicator::Tab {
+                group_idx: 1,
+                insert_after: true,
+            })
+        );
+        assert_eq!(
+            compute_tab_drag_indicator(&lay, 0, tab2.right + 12.0, tab2.center_y()),
+            Some(DragIndicator::TabEnd)
+        );
+        // Dragging last tab past the end is a no-op -> None
+        assert_eq!(
+            compute_tab_drag_indicator(&lay, 2, tab2.right + 12.0, tab2.center_y()),
+            None
+        );
+        // Outside tab viewport -> None
+        assert_eq!(
+            compute_tab_drag_indicator(&lay, 0, tab1.center_x(), lay.grid_viewport.center_y()),
+            None
+        );
+    }
 }
