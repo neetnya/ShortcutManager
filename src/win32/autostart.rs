@@ -9,7 +9,6 @@ use crate::win32::to_wide_null;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "ShortcutManager";
 
-#[allow(dead_code)]
 pub fn is_enabled() -> bool {
     let subkey = to_wide_null(RUN_KEY);
     let name = to_wide_null(VALUE_NAME);

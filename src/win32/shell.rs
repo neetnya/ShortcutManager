@@ -4,19 +4,17 @@ use std::sync::{Arc, Mutex};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, WPARAM};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW, ShellExecuteW, ShellLink,
     FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-    SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 
 use crate::model::{normalize_path_key, ShortcutGroup, ShortcutItem};
 use crate::storage::PathResolver;
-use crate::win32::{from_wide_null, to_wide_null, WM_APP_OPEN_RESULT};
+use crate::win32::{from_wide_null, to_wide_null, ComGuard, WM_APP_OPEN_RESULT};
 
 /// Native COM `.lnk` resolver using `IShellLinkW` + `IPersistFile` (no WScript.Shell needed).
 pub fn resolve_lnk(lnk_path: &str) -> Option<(String, String)> {
@@ -24,38 +22,27 @@ pub fn resolve_lnk(lnk_path: &str) -> Option<(String, String)> {
         return None;
     }
 
+    let _com = ComGuard::init_sta();
     unsafe {
-        let com_inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let result = (|| -> Option<(String, String)> {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            let persist: IPersistFile = link.cast().ok()?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
 
-            let wide_path = to_wide_null(lnk_path);
-            persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).ok()?;
+        let wide_path = to_wide_null(lnk_path);
+        persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).ok()?;
 
-            let mut target_buf = [0u16; MAX_PATH as usize * 2];
-            link.GetPath(
-                &mut target_buf,
-                std::ptr::null_mut(),
-                SLGP_RAWPATH.0 as u32,
-            )
-            .ok()?;
-            let target = from_wide_null(&target_buf);
-            if target.trim().is_empty() {
-                return None;
-            }
-
-            let mut args_buf = [0u16; 1024];
-            let _ = link.GetArguments(&mut args_buf);
-            let args = from_wide_null(&args_buf);
-
-            Some((target, args))
-        })();
-
-        if com_inited {
-            CoUninitialize();
+        // Pass flags = 0 so Windows expands environment variables like %windir% / %LOCALAPPDATA%
+        let mut target_buf = [0u16; MAX_PATH as usize * 2];
+        link.GetPath(&mut target_buf, std::ptr::null_mut(), 0).ok()?;
+        let target = from_wide_null(&target_buf);
+        if target.trim().is_empty() {
+            return None;
         }
-        result
+
+        let mut args_buf = [0u16; 1024];
+        let _ = link.GetArguments(&mut args_buf);
+        let args = from_wide_null(&args_buf);
+
+        Some((target, args))
     }
 }
 
@@ -129,14 +116,8 @@ pub fn open_item_async(
     std::thread::Builder::new()
         .name("sm-open".into())
         .spawn(move || {
-            let err = unsafe {
-                let com_inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-                let res = open_item_sync(&full_path, &arguments);
-                if com_inited {
-                    CoUninitialize();
-                }
-                res
-            };
+            let _com = ComGuard::init_sta();
+            let err = open_item_sync(&full_path, &arguments);
             if let Ok(mut q) = results.lock() {
                 q.push_back(err);
             }
@@ -204,6 +185,7 @@ fn open_item_sync(full_path: &str, arguments: &str) -> Option<String> {
 
 pub fn reveal_in_explorer_async(full_path: String) {
     std::thread::spawn(move || {
+        let _com = ComGuard::init_sta();
         let p = Path::new(&full_path);
         let exe = to_wide_null("explorer.exe");
         let op = to_wide_null("open");
@@ -230,6 +212,7 @@ pub fn reveal_in_explorer_async(full_path: String) {
 
 pub fn open_parent_dir_async(full_path: String) {
     std::thread::spawn(move || {
+        let _com = ComGuard::init_sta();
         let p = Path::new(&full_path);
         let Some(parent) = p.parent() else {
             return;

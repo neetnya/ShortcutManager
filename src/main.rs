@@ -5,7 +5,6 @@ mod storage;
 mod ui;
 mod win32;
 
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -19,6 +18,7 @@ use crate::ui::main_window::MainWindow;
 use crate::ui::renderer::Renderer;
 use crate::win32::icons::extract_icon_sync;
 use crate::win32::single_instance::SingleInstanceGuard;
+use crate::win32::ComGuard;
 
 fn main() {
     unsafe {
@@ -28,23 +28,20 @@ fn main() {
             dwICC: ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let _com = ComGuard::init_sta();
 
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a.eq_ignore_ascii_case("--selftest")) {
         let code = run_selftest();
-        unsafe { CoUninitialize() };
+        drop(_com);
         std::process::exit(code);
     }
 
     let single_instance = match SingleInstanceGuard::acquire() {
         Some(g) => Some(g),
-        None => {
-            unsafe { CoUninitialize() };
-            return;
-        }
+        None => return,
     };
 
     let resolver = PathResolver::from_current_exe();
@@ -67,10 +64,6 @@ fn main() {
         state,
         single_instance,
     );
-
-    unsafe {
-        CoUninitialize();
-    }
 }
 
 fn run_selftest() -> i32 {

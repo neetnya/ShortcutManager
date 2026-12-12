@@ -180,6 +180,10 @@ impl PortableStore {
             if let Some(parent) = roaming.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            // Seed roaming store from existing read-only portable config if roaming doesn't exist yet
+            if !roaming.exists() && portable_path.exists() {
+                let _ = fs::copy(&portable_path, &roaming);
+            }
             Self {
                 file_name: file_name.to_string(),
                 file_path: roaming,

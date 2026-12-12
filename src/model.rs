@@ -87,7 +87,8 @@ pub struct ShortcutItem {
     pub display_name: String,
     pub arguments: String,
 
-    #[serde(skip)]
+    /// Persisted as initial startup hint so folders display proper icons before background probe finishes.
+    #[serde(default)]
     pub is_directory: bool,
     #[serde(skip)]
     pub exists: bool,

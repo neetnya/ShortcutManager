@@ -6,10 +6,10 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, LoadIconW, LoadImageW,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, LoadImageW,
     PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_NULL,
+    LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::win32::{to_wide_null, WM_APP_TRAY};
@@ -23,29 +23,27 @@ const TRAY_UID: u32 = 1;
 pub struct TrayIcon {
     hwnd: HWND,
     hicon: HICON,
-    owns_icon: bool,
     visible: bool,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let (hicon, owns_icon) = load_app_icon(16);
+        let hicon = load_app_icon(16);
         Self {
             hwnd,
             hicon,
-            owns_icon,
             visible: false,
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_visible(&self) -> bool {
         self.visible
     }
 
-    pub fn show(&mut self) {
+    /// Shows the tray icon; returns true if the icon is now registered in the notification area.
+    pub fn show(&mut self) -> bool {
         if self.visible {
-            return;
+            return true;
         }
         let mut nid = self.base_nid();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -58,6 +56,13 @@ impl TrayIcon {
                 self.visible = true;
             }
         }
+        self.visible
+    }
+
+    /// Recreates the tray icon after Explorer restarts (`TaskbarCreated`).
+    pub fn recreate(&mut self) -> bool {
+        self.visible = false;
+        self.show()
     }
 
     pub fn hide(&mut self) {
@@ -138,16 +143,12 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         self.hide();
-        if self.owns_icon && !self.hicon.is_invalid() {
-            unsafe {
-                let _ = DestroyIcon(self.hicon);
-            }
-        }
     }
 }
 
-/// Loads the embedded application icon (resource ID 1 from winresource) or falls back to system default.
-pub fn load_app_icon(size: i32) -> (HICON, bool) {
+/// Loads the embedded shared application icon (resource ID 1) or falls back to system default.
+/// Uses `LR_SHARED` so the OS manages the handle lifetime with zero handle leaks.
+pub fn load_app_icon(size: i32) -> HICON {
     unsafe {
         if let Ok(hmod) = GetModuleHandleW(PCWSTR::null()) {
             let hinst = HINSTANCE(hmod.0);
@@ -157,15 +158,14 @@ pub fn load_app_icon(size: i32) -> (HICON, bool) {
                 IMAGE_ICON,
                 size,
                 size,
-                LR_DEFAULTSIZE,
+                LR_DEFAULTSIZE | LR_SHARED,
             ) {
                 if !h.is_invalid() {
-                    return (HICON(h.0), true);
+                    return HICON(h.0);
                 }
             }
         }
-        let fallback = LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default();
-        (fallback, false)
+        LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default()
     }
 }
 

@@ -20,23 +20,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTCAPTION,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MF_DISABLED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SC_MAXIMIZE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCDESTROY, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC,
+    HMENU, HTCAPTION, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDOK, MB_ICONQUESTION, MB_OKCANCEL,
+    MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SC_MAXIMIZE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDBLCLK,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::model::{AppSettings, AppState, ThemeMode};
@@ -181,6 +183,9 @@ struct WindowCtx {
     hwnd: HWND,
     search_edit: HWND,
     rename_edit: HWND,
+    taskbar_created_msg: u32,
+    active_modal: Cell<HWND>,
+    modal_busy: Cell<bool>,
     // Lock-free cells for WM_CTLCOLOREDIT so synchronous child paint never re-borrows `inner`
     edit_text_ref: Cell<COLORREF>,
     edit_bg_ref: Cell<COLORREF>,
@@ -232,6 +237,7 @@ pub struct MainWindow {
     in_tray: bool,
     force_exit: bool,
     temp_topmost_active: bool,
+    has_probed: bool,
 }
 
 impl MainWindow {
@@ -246,7 +252,10 @@ impl MainWindow {
         unsafe {
             let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null())?.0);
             let class_name = to_wide_null("ShortcutManagerRs_MainWindow");
-            let (app_icon, _owns) = load_app_icon(32);
+            let app_icon = load_app_icon(32);
+            let app_icon_sm = load_app_icon(16);
+            let tb_msg_w = to_wide_null("TaskbarCreated");
+            let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_msg_w.as_ptr()));
 
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -254,6 +263,7 @@ impl MainWindow {
                 lpfnWndProc: Some(main_wnd_proc),
                 hInstance: hinst,
                 hIcon: app_icon,
+                hIconSm: app_icon_sm,
                 hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(class_name.as_ptr()),
                 ..Default::default()
@@ -300,18 +310,19 @@ impl MainWindow {
 
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let scale = dpi / 96.0;
+            // Always convert saved DIP width/height to physical pixels for the current monitor DPI
+            let w_px = (settings.window_width.max(520) as f32 * scale).round() as i32;
+            let h_px = (settings.window_height.max(400) as f32 * scale).round() as i32;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                w_px,
+                h_px,
+                SWP_NOZORDER | SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+            );
             if settings.window_left.is_none() || settings.window_top.is_none() {
-                let w_px = (settings.window_width as f32 * scale).round() as i32;
-                let h_px = (settings.window_height as f32 * scale).round() as i32;
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    0,
-                    0,
-                    w_px,
-                    h_px,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
                 center_window_on_monitor(hwnd, HWND::default());
             } else {
                 ensure_window_on_screen(hwnd);
@@ -333,7 +344,10 @@ impl MainWindow {
             let tray = TrayIcon::new(hwnd);
             let mut hotkey = GlobalHotkey::new(hwnd);
             hotkey.register(settings.hotkey_modifiers, settings.hotkey_key);
-            let _ = autostart::set_enabled(settings.auto_start);
+            // Avoid unnecessary HKCU\Run registry writes when autostart is disabled and already absent
+            if settings.auto_start || autostart::is_enabled() {
+                let _ = autostart::set_enabled(settings.auto_start);
+            }
 
             let edit_font = OwnedFont(create_edit_font(dpi));
             let raw_bg_brush = CreateSolidBrush(theme.edit_bg_ref);
@@ -426,6 +440,7 @@ impl MainWindow {
                 in_tray: false,
                 force_exit: false,
                 temp_topmost_active: false,
+                has_probed: false,
             };
 
             win.position_search_edit();
@@ -437,6 +452,9 @@ impl MainWindow {
                 hwnd,
                 search_edit,
                 rename_edit,
+                taskbar_created_msg,
+                active_modal: Cell::new(HWND::default()),
+                modal_busy: Cell::new(false),
                 edit_text_ref: Cell::new(theme.edit_text_ref),
                 edit_bg_ref: Cell::new(theme.edit_bg_ref),
                 edit_bg_brush: Cell::new(raw_bg_brush),
@@ -472,16 +490,24 @@ impl MainWindow {
             }
 
             if start_minimized {
-                {
+                let tray_ok = {
                     let mut w = ctx.inner.borrow_mut();
-                    w.in_tray = true;
-                    w.tray.show();
+                    let ok = w.tray.show();
+                    if ok {
+                        w.in_tray = true;
+                    }
+                    ok
+                };
+                if tray_ok {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    trim_working_set();
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
-                let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 force_foreground(hwnd);
-                ctx.inner.borrow().start_background_probe();
+                ctx.inner.borrow_mut().start_background_probe();
             }
 
             let mut msg = MSG::default();
@@ -611,18 +637,22 @@ impl MainWindow {
 
     fn save_geometry_now(&mut self) {
         unsafe {
-            if self.in_tray || !IsWindowVisible(self.hwnd).as_bool() {
+            if self.in_tray
+                || !IsWindowVisible(self.hwnd).as_bool()
+                || IsIconic(self.hwnd).as_bool()
+            {
                 return;
             }
             let mut rc = RECT::default();
             if GetWindowRect(self.hwnd, &mut rc).is_ok() {
-                let w = rc.right - rc.left;
-                let h = rc.bottom - rc.top;
-                if w >= 400 && h >= 300 {
+                let scale = self.scale();
+                let w_dip = ((rc.right - rc.left) as f32 / scale).round() as i32;
+                let h_dip = ((rc.bottom - rc.top) as f32 / scale).round() as i32;
+                if w_dip >= 520 && h_dip >= 400 {
                     self.settings.window_left = Some(rc.left);
                     self.settings.window_top = Some(rc.top);
-                    self.settings.window_width = w;
-                    self.settings.window_height = h;
+                    self.settings.window_width = w_dip;
+                    self.settings.window_height = h_dip;
                     self.save_settings_now();
                 }
             }
@@ -638,7 +668,8 @@ impl MainWindow {
         }
     }
 
-    fn start_background_probe(&self) {
+    fn start_background_probe(&mut self) {
+        self.has_probed = true;
         let mut paths: Vec<String> = Vec::new();
         for g in &self.state.groups {
             for item in &g.items {
@@ -728,8 +759,14 @@ impl MainWindow {
         }
         self.rename_target = RenameTarget::None;
         self.save_geometry_now();
+        if !self.tray.show() {
+            // Failed to register tray icon (e.g., Explorer restarting); minimize instead of hiding invisibly
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            }
+            return false;
+        }
         self.in_tray = true;
-        self.tray.show();
         if !self.settings.has_shown_tray_hint {
             let hk = format_hotkey(self.settings.hotkey_modifiers, self.settings.hotkey_key);
             self.tray.show_balloon(
@@ -754,6 +791,20 @@ impl MainWindow {
         if self.settings.always_on_top {
             set_topmost_no_activate(self.hwnd, true);
         }
+        if !self.has_probed {
+            self.start_background_probe();
+        }
+        self.invalidate();
+    }
+
+    fn cancel_active_drag(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TAB_SCROLL);
+        }
+        self.tab_scroll_dir = 0.0;
+        self.drag_mode = DragMode::None;
+        self.drag_indicator = None;
+        self.pressed = HitTarget::None;
         self.invalidate();
     }
 
@@ -1180,6 +1231,16 @@ impl MainWindow {
                     }
                 }
 
+                // Guard against ghost drags when LMB was released outside client area
+                let lmb_down = (wparam.0 & MK_LBUTTON.0 as usize) != 0;
+                if !matches!(self.drag_mode, DragMode::None) && !lmb_down {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.cancel_active_drag();
+                    return (Some(LRESULT(0)), DeferredAction::None);
+                }
+
                 match self.drag_mode {
                     DragMode::Scrollbar {
                         start_y,
@@ -1354,6 +1415,7 @@ impl MainWindow {
                         self.tab_scroll_dir = -1.0;
                         self.scroll_tabs(-90.0);
                         unsafe {
+                            SetCapture(self.hwnd);
                             let _ = SetTimer(self.hwnd, TIMER_TAB_SCROLL, 80, None);
                         }
                         DeferredAction::None
@@ -1362,6 +1424,7 @@ impl MainWindow {
                         self.tab_scroll_dir = 1.0;
                         self.scroll_tabs(90.0);
                         unsafe {
+                            SetCapture(self.hwnd);
                             let _ = SetTimer(self.hwnd, TIMER_TAB_SCROLL, 80, None);
                         }
                         DeferredAction::None
@@ -1387,10 +1450,23 @@ impl MainWindow {
             }
 
             WM_LBUTTONUP => {
-                unsafe {
-                    let _ = KillTimer(self.hwnd, TIMER_TAB_SCROLL);
+                if self.tab_scroll_dir != 0.0 {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_TAB_SCROLL);
+                        let _ = ReleaseCapture();
+                    }
+                    self.tab_scroll_dir = 0.0;
                 }
-                self.tab_scroll_dir = 0.0;
+
+                // Guard against ghost drags when LMB was released outside client area
+                let lmb_down = (wparam.0 & MK_LBUTTON.0 as usize) != 0;
+                if !matches!(self.drag_mode, DragMode::None) && !lmb_down {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.cancel_active_drag();
+                    return (Some(LRESULT(0)), DeferredAction::None);
+                }
 
                 match self.drag_mode {
                     DragMode::DraggingTile { item_idx } => {
@@ -1445,6 +1521,11 @@ impl MainWindow {
                     }
                 }
                 self.pressed = HitTarget::None;
+                (Some(LRESULT(0)), DeferredAction::None)
+            }
+
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                self.cancel_active_drag();
                 (Some(LRESULT(0)), DeferredAction::None)
             }
 
@@ -1563,7 +1644,10 @@ impl MainWindow {
 
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_ID {
-                    if self.in_tray || unsafe { !IsWindowVisible(self.hwnd).as_bool() } {
+                    if ctx.modal_busy.get() {
+                        let m = ctx.active_modal.get();
+                        force_foreground(if !m.is_invalid() { m } else { self.hwnd });
+                    } else if self.in_tray || unsafe { !IsWindowVisible(self.hwnd).as_bool() } {
                         self.restore_from_tray();
                     } else {
                         force_foreground(self.hwnd);
@@ -1573,7 +1657,12 @@ impl MainWindow {
             }
 
             WM_APP_ACTIVATE => {
-                self.restore_from_tray();
+                if ctx.modal_busy.get() {
+                    let m = ctx.active_modal.get();
+                    force_foreground(if !m.is_invalid() { m } else { self.hwnd });
+                } else {
+                    self.restore_from_tray();
+                }
                 (Some(LRESULT(0)), DeferredAction::None)
             }
 
@@ -1630,6 +1719,13 @@ impl MainWindow {
 
             WM_APP_TRAY => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
+                if ctx.modal_busy.get() {
+                    if matches!(ev, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP) {
+                        let m = ctx.active_modal.get();
+                        force_foreground(if !m.is_invalid() { m } else { self.hwnd });
+                    }
+                    return (Some(LRESULT(0)), DeferredAction::None);
+                }
                 let action = match ev {
                     WM_LBUTTONUP | WM_MBUTTONUP => {
                         self.restore_from_tray();
@@ -1699,6 +1795,13 @@ impl MainWindow {
                 self.hotkey.unregister();
                 unsafe {
                     PostQuitMessage(0);
+                }
+                (Some(LRESULT(0)), DeferredAction::None)
+            }
+
+            _ if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg => {
+                if self.in_tray || self.tray.is_visible() {
+                    let _ = self.tray.recreate();
                 }
                 (Some(LRESULT(0)), DeferredAction::None)
             }
@@ -1861,42 +1964,70 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
         }
 
         DeferredAction::OpenSettings => {
+            if ctx.modal_busy.get() {
+                let m = ctx.active_modal.get();
+                if !m.is_invalid() {
+                    force_foreground(m);
+                }
+                return;
+            }
             let (dpi, current) = {
                 let Ok(w) = ctx.inner.try_borrow() else {
                     return;
                 };
                 (w.dpi, w.settings.clone())
             };
-            if let Some(updated) = show_settings_dialog(ctx.hwnd, dpi, &current) {
+            ctx.modal_busy.set(true);
+            let updated_opt = show_settings_dialog(ctx.hwnd, dpi, &current, &ctx.active_modal);
+            ctx.modal_busy.set(false);
+            if let Some(updated) = updated_opt {
                 if let Ok(mut w) = ctx.inner.try_borrow_mut() {
+                    let prev_mods = w.settings.hotkey_modifiers;
+                    let prev_key = w.settings.hotkey_key;
+                    let prev_hk_ok = w.hotkey.is_registered();
                     let theme_changed = updated.theme != w.settings.theme;
-                    let hotkey_changed = updated.hotkey_modifiers != w.settings.hotkey_modifiers
-                        || updated.hotkey_key != w.settings.hotkey_key;
+                    let hotkey_changed = updated.hotkey_modifiers != prev_mods
+                        || updated.hotkey_key != prev_key;
                     let autostart_changed = updated.auto_start != w.settings.auto_start;
 
                     w.settings = updated;
+                    let mut status_msg = "设置已保存".to_string();
+
+                    if hotkey_changed {
+                        let mods = w.settings.hotkey_modifiers;
+                        let key = w.settings.hotkey_key;
+                        if !w.hotkey.register(mods, key) {
+                            let name = format_hotkey(mods, key);
+                            if prev_hk_ok && w.hotkey.register(prev_mods, prev_key) {
+                                w.settings.hotkey_modifiers = prev_mods;
+                                w.settings.hotkey_key = prev_key;
+                                status_msg = format!("热键 {} 被占用，已保留原热键", name);
+                            } else {
+                                status_msg = format!("全局热键 {} 被占用，请更换", name);
+                            }
+                        }
+                    }
+
                     w.save_settings_now();
 
                     if theme_changed {
                         let mode = w.settings.theme;
                         w.apply_theme(mode, ctx);
                     }
-                    if hotkey_changed {
-                        let mods = w.settings.hotkey_modifiers;
-                        let key = w.settings.hotkey_key;
-                        w.hotkey.register(mods, key);
-                    }
                     if autostart_changed {
                         let _ = autostart::set_enabled(w.settings.auto_start);
                     }
                     set_topmost_no_activate(w.hwnd, w.settings.always_on_top);
-                    w.set_status("设置已保存");
+                    w.set_status(status_msg);
                     w.invalidate();
                 }
             }
         }
 
         DeferredAction::EditItemPath(item_idx) => {
+            if ctx.modal_busy.get() {
+                return;
+            }
             let snapshot = {
                 let Ok(w) = ctx.inner.try_borrow() else {
                     return;
@@ -1914,9 +2045,18 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
             let Some((dpi, dark, init_name, init_path, init_args)) = snapshot else {
                 return;
             };
-            if let Some(res) =
-                show_path_edit_dialog(ctx.hwnd, dpi, dark, &init_name, &init_path, &init_args)
-            {
+            ctx.modal_busy.set(true);
+            let res_opt = show_path_edit_dialog(
+                ctx.hwnd,
+                dpi,
+                dark,
+                &init_name,
+                &init_path,
+                &init_args,
+                &ctx.active_modal,
+            );
+            ctx.modal_busy.set(false);
+            if let Some(res) = res_opt {
                 if let Ok(mut w) = ctx.inner.try_borrow_mut() {
                     if let Some(norm) = w.resolver.normalize_user_input(&res.path) {
                         let storage_p = w.resolver.to_storage_path(&norm);
@@ -1930,7 +2070,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                         w.save_config_now();
                         w.renderer.clear_icon_bitmaps();
                         w.icons.clear();
-                        w.state.status_text = "已更新快捷方式".into();
+                        w.set_status("已更新快捷方式");
                         w.invalidate();
                     }
                 }
@@ -1938,13 +2078,21 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
         }
 
         DeferredAction::ImportDialog { folders } => {
+            if ctx.modal_busy.get() {
+                return;
+            }
+            ctx.modal_busy.set(true);
             let paths = pick_paths_dialog(ctx.hwnd, folders);
+            ctx.modal_busy.set(false);
             if let Ok(mut w) = ctx.inner.try_borrow_mut() {
                 w.import_paths(&paths);
             }
         }
 
         DeferredAction::CleanupMissingConfirm => {
+            if ctx.modal_busy.get() {
+                return;
+            }
             let missing = {
                 let Ok(w) = ctx.inner.try_borrow() else {
                     return;
@@ -1958,7 +2106,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
             };
             if missing == 0 {
                 if let Ok(mut w) = ctx.inner.try_borrow_mut() {
-                    w.state.status_text = "当前分组没有失效项".into();
+                    w.set_status("当前分组没有失效项");
                     w.invalidate();
                 }
                 return;
@@ -1968,6 +2116,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                 missing
             ));
             let title = to_wide_null("清理失效项");
+            ctx.modal_busy.set(true);
             let ans = unsafe {
                 MessageBoxW(
                     ctx.hwnd,
@@ -1976,6 +2125,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                     MB_OKCANCEL | MB_ICONQUESTION,
                 )
             };
+            ctx.modal_busy.set(false);
             if ans == IDOK {
                 if let Ok(mut w) = ctx.inner.try_borrow_mut() {
                     w.state.remove_missing_items();
@@ -2320,6 +2470,7 @@ fn delete_group_with_confirm(ctx: &Rc<WindowCtx>, idx: usize) {
             info.0, info.1
         ));
         let title = to_wide_null("删除分组");
+        ctx.modal_busy.set(true);
         let ans = unsafe {
             MessageBoxW(
                 ctx.hwnd,
@@ -2328,6 +2479,7 @@ fn delete_group_with_confirm(ctx: &Rc<WindowCtx>, idx: usize) {
                 MB_OKCANCEL | MB_ICONQUESTION,
             )
         };
+        ctx.modal_busy.set(false);
         if ans != IDOK {
             return;
         }

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windows::core::{w, PCWSTR};
@@ -730,7 +730,12 @@ unsafe fn draw_settings_scene(
     draw_button(rt, &brush, &theme, &d2d.fmt_btn, lay.btn_cancel, "取消", false, hover == SettingsHit::CancelBtn);
 }
 
-pub fn show_settings_dialog(owner: HWND, dpi: f32, current: &AppSettings) -> Option<AppSettings> {
+pub fn show_settings_dialog(
+    owner: HWND,
+    dpi: f32,
+    current: &AppSettings,
+    active_modal: &Cell<HWND>,
+) -> Option<AppSettings> {
     unsafe {
         let d2d = DialogD2D::new().ok()?;
         let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).ok()?.0);
@@ -784,6 +789,7 @@ pub fn show_settings_dialog(owner: HWND, dpi: f32, current: &AppSettings) -> Opt
             closed: false,
         }));
         SetWindowLongPtrW(dlg, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
+        active_modal.set(dlg);
 
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
@@ -803,6 +809,7 @@ pub fn show_settings_dialog(owner: HWND, dpi: f32, current: &AppSettings) -> Opt
             DispatchMessageW(&msg);
         }
 
+        active_modal.set(HWND::default());
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(dlg);
@@ -1090,6 +1097,7 @@ pub fn show_path_edit_dialog(
     initial_name: &str,
     initial_path: &str,
     initial_args: &str,
+    active_modal: &Cell<HWND>,
 ) -> Option<PathEditResult> {
     unsafe {
         let d2d = DialogD2D::new().ok()?;
@@ -1138,7 +1146,33 @@ pub fn show_path_edit_dialog(
         let scale = dpi / 96.0;
         let cls_edit = to_wide_null("EDIT");
 
-        let mk_edit = |text: &str, pill: RectF| -> HWND {
+        struct PathInitGuard {
+            dlg: HWND,
+            font: HFONT,
+            brush: HBRUSH,
+        }
+        impl Drop for PathInitGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.dlg.is_invalid() {
+                        let _ = DestroyWindow(self.dlg);
+                    }
+                    if !self.font.is_invalid() {
+                        let _ = DeleteObject(self.font);
+                    }
+                    if !self.brush.is_invalid() {
+                        let _ = DeleteObject(self.brush);
+                    }
+                }
+            }
+        }
+        let mut guard = PathInitGuard {
+            dlg,
+            font,
+            brush: edit_bg_brush,
+        };
+
+        let mk_edit = |text: &str, pill: RectF| -> windows::core::Result<HWND> {
             let t = to_wide_null(text);
             let h = CreateWindowExW(
                 Default::default(),
@@ -1156,8 +1190,7 @@ pub fn show_path_edit_dialog(
                 None,
                 hinst,
                 None,
-            )
-            .unwrap();
+            )?;
             let _ = SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = MoveWindow(
                 h,
@@ -1167,12 +1200,12 @@ pub fn show_path_edit_dialog(
                 ((pill.height() - 10.0) * scale).round().max(16.0) as i32,
                 false,
             );
-            h
+            Ok(h)
         };
 
-        let edit_name = mk_edit(initial_name, layout.name_pill);
-        let edit_path = mk_edit(initial_path, layout.path_pill);
-        let edit_args = mk_edit(initial_args, layout.args_pill);
+        let edit_name = mk_edit(initial_name, layout.name_pill).ok()?;
+        let edit_path = mk_edit(initial_path, layout.path_pill).ok()?;
+        let edit_args = mk_edit(initial_args, layout.args_pill).ok()?;
 
         let state = Rc::new(RefCell::new(PathDialogState {
             dpi,
@@ -1190,6 +1223,7 @@ pub fn show_path_edit_dialog(
             result: None,
         }));
         SetWindowLongPtrW(dlg, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
+        active_modal.set(dlg);
 
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
@@ -1227,12 +1261,16 @@ pub fn show_path_edit_dialog(
             DispatchMessageW(&msg);
         }
 
+        active_modal.set(HWND::default());
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(dlg);
+        guard.dlg = HWND::default();
         let _ = DeleteObject(font);
+        guard.font = HFONT::default();
         let bg_brush = state.borrow().edit_bg_brush;
         let _ = DeleteObject(bg_brush);
+        guard.brush = HBRUSH::default();
         let _ = SetFocus(owner);
 
         let mut st = state.borrow_mut();

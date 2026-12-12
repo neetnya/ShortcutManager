@@ -6,7 +6,8 @@ pub mod single_instance;
 pub mod tray;
 pub mod window_effects;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -19,6 +20,28 @@ pub const WM_APP_ICON_READY: u32 = WM_APP + 2;
 pub const WM_APP_ACTIVATE: u32 = WM_APP + 3;
 pub const WM_APP_OPEN_RESULT: u32 = WM_APP + 4;
 pub const WM_APP_PROBE_DONE: u32 = WM_APP + 5;
+
+/// RAII STA COM guard: only calls `CoUninitialize` if `CoInitializeEx` succeeded.
+pub struct ComGuard {
+    inited: bool,
+}
+
+impl ComGuard {
+    pub fn init_sta() -> Self {
+        let inited = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { inited }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.inited {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -45,15 +68,20 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             let _ = CloseClipboard();
-            return true;
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            // Caller retains ownership of hmem if SetClipboardData fails
+            let _ = GlobalFree(hmem);
         }
         let _ = CloseClipboard();
-        let _ = HGLOBAL(hmem.0);
-        false
+        ok
     }
 }
