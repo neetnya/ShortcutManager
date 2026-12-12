@@ -31,17 +31,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG, SW_SHOW, WM_CLOSE, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::model::{AppSettings, ThemeMode, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
@@ -964,6 +965,27 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
 
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                st.dpi = new_dpi;
+                st.d2d.target = None;
+                let suggested = *(lparam.0 as *const RECT);
+                drop(st);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u32;
             if st.capturing_hotkey {
@@ -972,8 +994,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
-                let is_mod = matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0x09);
-                if !is_mod && vk > 0 && vk <= 0xFF {
+                if is_valid_hotkey_vk(vk) {
                     st.draft.hotkey_key = vk;
                     st.capturing_hotkey = false;
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1082,12 +1103,64 @@ struct PathDialogState {
     edit_name: HWND,
     edit_path: HWND,
     edit_args: HWND,
+    edit_font: HFONT,
     edit_bg_brush: HBRUSH,
     hover: PathHit,
     tracking_mouse: bool,
+    error_text: Option<&'static str>,
     accepted: bool,
     closed: bool,
     result: Option<PathEditResult>,
+}
+
+fn is_valid_hotkey_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x30..=0x39        // 0-9
+        | 0x41..=0x5A      // A-Z
+        | 0x70..=0x7B      // F1-F12
+        | 0x20             // Space
+        | 0x21..=0x28      // PageUp/Down, End, Home, Arrows
+        | 0x2D..=0x2E      // Insert, Delete
+        | 0xBA..=0xC0      // OEM punctuation / `
+        | 0xDB..=0xDF      // OEM brackets
+    )
+}
+
+unsafe fn position_path_edits(st: &PathDialogState) {
+    let scale = st.dpi / 96.0;
+    for (h, pill) in [
+        (st.edit_name, st.layout.name_pill),
+        (st.edit_path, st.layout.path_pill),
+        (st.edit_args, st.layout.args_pill),
+    ] {
+        let _ = MoveWindow(
+            h,
+            ((pill.left + 8.0) * scale).round() as i32,
+            ((pill.top + 5.0) * scale).round() as i32,
+            ((pill.width() - 16.0) * scale).round().max(20.0) as i32,
+            ((pill.height() - 10.0) * scale).round().max(16.0) as i32,
+            true,
+        );
+    }
+}
+
+unsafe fn try_accept_path_dialog(st: &mut PathDialogState, hwnd: HWND) {
+    let path_str = get_window_string(st.edit_path);
+    if path_str.trim().is_empty() {
+        st.error_text = Some("目标路径不能为空");
+        let _ = SetFocus(st.edit_path);
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    st.error_text = None;
+    st.result = Some(PathEditResult {
+        display_name: get_window_string(st.edit_name),
+        path: path_str,
+        arguments: get_window_string(st.edit_args),
+    });
+    st.accepted = true;
+    st.closed = true;
 }
 
 pub fn show_path_edit_dialog(
@@ -1215,13 +1288,18 @@ pub fn show_path_edit_dialog(
             edit_name,
             edit_path,
             edit_args,
+            edit_font: font,
             edit_bg_brush,
             hover: PathHit::None,
             tracking_mouse: false,
+            error_text: None,
             accepted: false,
             closed: false,
             result: None,
         }));
+        // State now owns font & brush so WM_DPICHANGED can replace font cleanly
+        guard.font = HFONT::default();
+        guard.brush = HBRUSH::default();
         SetWindowLongPtrW(dlg, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
         active_modal.set(dlg);
 
@@ -1241,19 +1319,27 @@ pub fn show_path_edit_dialog(
             }
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u32;
+                if vk == VK_TAB.0 as u32 {
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let edits = [edit_name, edit_path, edit_args];
+                    let focused = GetFocus();
+                    let cur = edits.iter().position(|&h| h == focused).unwrap_or(0);
+                    let next = if shift {
+                        (cur + edits.len() - 1) % edits.len()
+                    } else {
+                        (cur + 1) % edits.len()
+                    };
+                    let _ = SetFocus(edits[next]);
+                    let _ = SendMessageW(edits[next], EM_SETSEL, WPARAM(0), LPARAM(-1));
+                    continue;
+                }
                 if vk == VK_ESCAPE.0 as u32 {
                     state.borrow_mut().closed = true;
                     continue;
                 }
                 if vk == VK_RETURN.0 as u32 {
                     let mut st = state.borrow_mut();
-                    st.result = Some(PathEditResult {
-                        display_name: get_window_string(st.edit_name),
-                        path: get_window_string(st.edit_path),
-                        arguments: get_window_string(st.edit_args),
-                    });
-                    st.accepted = true;
-                    st.closed = true;
+                    try_accept_path_dialog(&mut st, dlg);
                     continue;
                 }
             }
@@ -1266,11 +1352,16 @@ pub fn show_path_edit_dialog(
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(dlg);
         guard.dlg = HWND::default();
-        let _ = DeleteObject(font);
-        guard.font = HFONT::default();
-        let bg_brush = state.borrow().edit_bg_brush;
-        let _ = DeleteObject(bg_brush);
-        guard.brush = HBRUSH::default();
+        let (final_font, final_brush) = {
+            let st = state.borrow();
+            (st.edit_font, st.edit_bg_brush)
+        };
+        if !final_font.is_invalid() {
+            let _ = DeleteObject(final_font);
+        }
+        if !final_brush.is_invalid() {
+            let _ = DeleteObject(final_brush);
+        }
         let _ = SetFocus(owner);
 
         let mut st = state.borrow_mut();
@@ -1316,13 +1407,7 @@ unsafe extern "system" fn path_dlg_proc(
             }
             PathHit::OkBtn => {
                 if let Ok(mut st) = state_rc.try_borrow_mut() {
-                    st.result = Some(PathEditResult {
-                        display_name: get_window_string(st.edit_name),
-                        path: get_window_string(st.edit_path),
-                        arguments: get_window_string(st.edit_args),
-                    });
-                    st.accepted = true;
-                    st.closed = true;
+                    try_accept_path_dialog(&mut st, hwnd);
                 }
             }
             PathHit::CancelBtn => {
@@ -1392,6 +1477,17 @@ unsafe extern "system" fn path_dlg_proc(
                     draw_field_label("启动参数（可选）", st.layout.card.top + 134.0);
                     draw_input_frame(st.layout.args_pill);
 
+                    if let Some(err) = st.error_text {
+                        brush.SetColor(&theme.warning);
+                        draw_text(
+                            &rt,
+                            err,
+                            &st.d2d.fmt_muted,
+                            RectF::from_xywh(16.0, st.layout.btn_ok.top, 240.0, 32.0),
+                            &brush,
+                        );
+                    }
+
                     draw_button(&rt, &brush, theme, &st.d2d.fmt_btn_bold, st.layout.btn_ok, "确定", true, st.hover == PathHit::OkBtn);
                     draw_button(&rt, &brush, theme, &st.d2d.fmt_btn, st.layout.btn_cancel, "取消", false, st.hover == PathHit::CancelBtn);
                 }
@@ -1400,6 +1496,37 @@ unsafe extern "system" fn path_dlg_proc(
                 }
             }
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                st.dpi = new_dpi;
+                st.d2d.target = None;
+                let new_font = create_ui_font(new_dpi, 9.5);
+                let old_font = st.edit_font;
+                st.edit_font = new_font;
+                for h in [st.edit_name, st.edit_path, st.edit_args] {
+                    let _ = SendMessageW(h, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(1));
+                }
+                if !old_font.is_invalid() {
+                    let _ = DeleteObject(old_font);
+                }
+                position_path_edits(&st);
+                let suggested = *(lparam.0 as *const RECT);
+                drop(st);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
 

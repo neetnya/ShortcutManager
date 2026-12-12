@@ -144,7 +144,7 @@ enum DeferredAction {
     FocusSearch,
     ClearSearchText,
     BeginRename { target: RenameTarget, text: String },
-    CommitRename,
+    CommitRename { restore_focus: bool },
     CancelRename,
     ApplyDpiWindowPos(RECT),
 }
@@ -824,7 +824,7 @@ impl MainWindow {
         let full = item.full_path(&self.resolver);
         let args = item.arguments.clone();
         let name = item.effective_name();
-        self.state.status_text = format!("正在打开 {}...", name);
+        self.set_status(format!("正在打开 {}...", name));
         self.invalidate();
 
         open_item_async(self.hwnd, full, args, Arc::clone(&self.open_results));
@@ -845,15 +845,55 @@ impl MainWindow {
         let created = create_import_items(raw_paths, self.state.current_group(), &self.resolver);
         let count = created.len();
         if count == 0 {
-            self.state.status_text = "没有可导入的新条目（可能已存在）".into();
+            self.set_status("没有可导入的新条目（可能已存在）");
             self.invalidate();
             return;
         }
         self.state.current_group_mut().items.extend(created);
         self.save_config_now();
-        self.state.status_text = format!("已导入 {} 项", count);
+        self.set_status(format!("已导入 {} 项", count));
         self.relayout();
         self.invalidate();
+    }
+
+    fn sync_status_timer(&mut self) {
+        let msg = self.state.status_text.clone();
+        self.set_status(msg);
+    }
+
+    fn ensure_rename_target_visible(&mut self, target: RenameTarget) {
+        match target {
+            RenameTarget::Tile(idx) => {
+                if let Some(tile) = self.layout.tile_rect_for(idx) {
+                    let vp = self.layout.grid_viewport;
+                    if tile.rect.top < vp.top + 6.0 {
+                        self.grid_scroll_y =
+                            (self.grid_scroll_y - (vp.top + 10.0 - tile.rect.top)).max(0.0);
+                        self.relayout();
+                    } else if tile.rect.bottom > vp.bottom - 6.0 {
+                        self.grid_scroll_y = (self.grid_scroll_y
+                            + (tile.rect.bottom - vp.bottom + 10.0))
+                            .min(self.layout.grid_scroll_max);
+                        self.relayout();
+                    }
+                }
+            }
+            RenameTarget::Tab(idx) => {
+                if let Some(tab) = self.layout.tab_rect_for(idx) {
+                    let vp = self.layout.tab_viewport;
+                    if tab.rect.left < vp.left {
+                        self.tab_scroll_x =
+                            (self.tab_scroll_x - (vp.left - tab.rect.left)).max(0.0);
+                        self.relayout();
+                    } else if tab.rect.right > vp.right {
+                        self.tab_scroll_x = (self.tab_scroll_x + (tab.rect.right - vp.right))
+                            .min(self.layout.tab_scroll_max);
+                        self.relayout();
+                    }
+                }
+            }
+            RenameTarget::None => {}
+        }
     }
 
     fn prepare_rename(&self, target: RenameTarget) -> Option<String> {
@@ -876,7 +916,7 @@ impl MainWindow {
         self.relayout();
         self.tab_scroll_x = self.layout.tab_scroll_max;
         self.relayout();
-        self.state.status_text = "已新建分组".into();
+        self.set_status("已新建分组");
         let text = self
             .prepare_rename(RenameTarget::Tab(idx))
             .unwrap_or_default();
@@ -933,6 +973,7 @@ impl MainWindow {
                 0x54 => return (true, self.create_new_group()),
                 0x5A => {
                     if self.state.undo_last_remove() {
+                        self.sync_status_timer();
                         self.save_config_now();
                         self.relayout();
                         self.invalidate();
@@ -967,6 +1008,7 @@ impl MainWindow {
                 if !self.state.selected_items.is_empty() {
                     let indices: Vec<usize> = self.state.selected_items.iter().copied().collect();
                     self.state.remove_items(&indices);
+                    self.sync_status_timer();
                     self.save_config_now();
                     self.relayout();
                     self.invalidate();
@@ -1157,6 +1199,14 @@ impl MainWindow {
                                 String::from_utf16_lossy(&buf[..n as usize])
                             };
                             self.state.filter_text = text;
+                            // Prune hidden items from selection so Delete/F2 never act on invisible tiles
+                            let vis = self.state.filtered_indices();
+                            self.state.selected_items.retain(|i| vis.contains(i));
+                            if let Some(a) = self.state.anchor_item {
+                                if !vis.contains(&a) {
+                                    self.state.anchor_item = self.state.selected_items.iter().copied().min();
+                                }
+                            }
                             self.grid_scroll_y = 0.0;
                             self.relayout();
                             self.invalidate();
@@ -1176,7 +1226,12 @@ impl MainWindow {
                     return (Some(LRESULT(0)), DeferredAction::None);
                 }
                 if id == ID_RENAME_EDIT && code == EN_KILLFOCUS {
-                    return (Some(LRESULT(0)), DeferredAction::CommitRename);
+                    return (
+                        Some(LRESULT(0)),
+                        DeferredAction::CommitRename {
+                            restore_focus: false,
+                        },
+                    );
                 }
                 (None, DeferredAction::None)
             }
@@ -1305,22 +1360,29 @@ impl MainWindow {
                     }
                     DragMode::DraggingTab { group_idx } => {
                         let mut indicator = None;
-                        if self.layout.tab_viewport.contains(x, y) {
-                            let mut hit_any = false;
-                            for tab in &self.layout.tabs {
-                                if tab.rect.contains(x, y) {
-                                    hit_any = true;
-                                    if tab.group_idx != group_idx {
-                                        indicator = Some(DragIndicator::Tab {
-                                            group_idx: tab.group_idx,
-                                            insert_after: x >= tab.rect.center_x(),
-                                        });
+                        if self.layout.tab_viewport.contains(x, y) && !self.layout.tabs.is_empty() {
+                            if let Some(last) = self.layout.tabs.last() {
+                                if x > last.rect.right + 4.0 {
+                                    indicator = Some(DragIndicator::TabEnd);
+                                } else {
+                                    // Pick nearest tab slot (handles inter-tab 6px gaps smoothly without snapping to TabEnd)
+                                    let mut best: Option<(usize, f32, bool)> = None;
+                                    for tab in &self.layout.tabs {
+                                        let dist = (x - tab.rect.center_x()).abs();
+                                        let after = x >= tab.rect.center_x();
+                                        if best.map_or(true, |(_, bd, _)| dist < bd) {
+                                            best = Some((tab.group_idx, dist, after));
+                                        }
                                     }
-                                    break;
+                                    if let Some((target_idx, _, after)) = best {
+                                        if target_idx != group_idx {
+                                            indicator = Some(DragIndicator::Tab {
+                                                group_idx: target_idx,
+                                                insert_after: after,
+                                            });
+                                        }
+                                    }
                                 }
-                            }
-                            if !hit_any {
-                                indicator = Some(DragIndicator::TabEnd);
                             }
                         }
                         self.drag_indicator = indicator;
@@ -1480,7 +1542,7 @@ impl MainWindow {
                         {
                             if self.state.reorder_item(item_idx, target, insert_after) {
                                 self.save_config_now();
-                                self.state.status_text = "已调整排序".into();
+                                self.set_status("已调整排序");
                             }
                         }
                         self.drag_mode = DragMode::None;
@@ -1502,7 +1564,7 @@ impl MainWindow {
                         };
                         if moved {
                             self.save_config_now();
-                            self.state.status_text = "已调整分组顺序".into();
+                            self.set_status("已调整分组顺序");
                         }
                         self.drag_mode = DragMode::None;
                         self.drag_indicator = None;
@@ -1546,6 +1608,24 @@ impl MainWindow {
                         } else {
                             DeferredAction::None
                         }
+                    }
+                    // Forward rapid double-clicks on toolbar/footer buttons so clicks aren't swallowed
+                    HitTarget::TabScrollLeft => {
+                        self.scroll_tabs(-90.0);
+                        DeferredAction::None
+                    }
+                    HitTarget::TabScrollRight => {
+                        self.scroll_tabs(90.0);
+                        DeferredAction::None
+                    }
+                    HitTarget::NewGroupBtn => self.create_new_group(),
+                    HitTarget::PinBtn => {
+                        self.toggle_pin();
+                        DeferredAction::None
+                    }
+                    HitTarget::ThemeBtn => {
+                        self.toggle_theme(ctx);
+                        DeferredAction::None
                     }
                     _ => DeferredAction::None,
                 };
@@ -1682,9 +1762,9 @@ impl MainWindow {
                 }
                 if let Some(err) = last_err {
                     if let Some(msg) = err {
-                        self.state.status_text = msg;
+                        self.set_status(msg);
                     } else {
-                        self.state.status_text.clear();
+                        self.set_status("");
                     }
                     self.invalidate();
                 }
@@ -1703,14 +1783,24 @@ impl MainWindow {
                     for (k, exists, is_dir) in probe.results {
                         map.insert(k, (exists, is_dir));
                     }
+                    let mut dir_changed = false;
                     for g in &mut self.state.groups {
                         for item in &mut g.items {
                             let key = item.path_key(&self.resolver);
                             if let Some(&(exists, is_dir)) = map.get(&key) {
                                 item.exists = exists;
-                                item.is_directory = is_dir;
+                                if item.is_directory != is_dir {
+                                    item.is_directory = is_dir;
+                                    dir_changed = true;
+                                }
                             }
                         }
+                    }
+                    if dir_changed {
+                        self.save_config_now();
+                    }
+                    if self.state.status_text == "正在刷新图标与路径状态..." {
+                        self.set_status("图标与路径状态已刷新");
                     }
                     self.invalidate();
                 }
@@ -1879,6 +1969,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
             // Cancel any previous rename first
             run_deferred(ctx, DeferredAction::CancelRename);
             if let Ok(mut w) = ctx.inner.try_borrow_mut() {
+                w.ensure_rename_target_visible(target);
                 w.rename_target = target;
                 w.reposition_rename_edit();
                 w.invalidate();
@@ -1892,7 +1983,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
             }
         }
 
-        DeferredAction::CommitRename => {
+        DeferredAction::CommitRename { restore_focus } => {
             let target = {
                 let Ok(mut w) = ctx.inner.try_borrow_mut() else {
                     return;
@@ -1911,6 +2002,9 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                 let mut buf = vec![0u16; (len.max(0) + 1) as usize];
                 let n = GetWindowTextW(ctx.rename_edit, &mut buf);
                 let _ = ShowWindow(ctx.rename_edit, SW_HIDE);
+                if restore_focus {
+                    let _ = SetFocus(ctx.hwnd);
+                }
                 String::from_utf16_lossy(&buf[..n as usize])
             };
 
@@ -1922,14 +2016,14 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                             if !trimmed.is_empty() {
                                 item.display_name = trimmed.to_string();
                                 w.save_config_now();
-                                w.state.status_text = format!("已重命名为「{}」", trimmed);
+                                w.set_status(format!("已重命名为「{}」", trimmed));
                             }
                         }
                     }
                     RenameTarget::Tab(idx) => {
                         if w.state.rename_group(idx, trimmed) {
                             w.save_config_now();
-                            w.state.status_text = format!("分组已重命名为「{}」", trimmed);
+                            w.set_status(format!("分组已重命名为「{}」", trimmed));
                         }
                     }
                     RenameTarget::None => {}
@@ -2070,6 +2164,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                         w.save_config_now();
                         w.renderer.clear_icon_bitmaps();
                         w.icons.clear();
+                        w.relayout();
                         w.set_status("已更新快捷方式");
                         w.invalidate();
                     }
@@ -2129,6 +2224,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
             if ans == IDOK {
                 if let Ok(mut w) = ctx.inner.try_borrow_mut() {
                     w.state.remove_missing_items();
+                    w.sync_status_timer();
                     w.save_config_now();
                     w.relayout();
                     w.invalidate();
@@ -2249,11 +2345,11 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                             .map(|it| it.full_path(&w.resolver))
                             .collect();
                         if copy_text_to_clipboard(w.hwnd, &lines.join("\r\n")) {
-                            w.state.status_text = if lines.len() > 1 {
+                            w.set_status(if lines.len() > 1 {
                                 format!("已复制 {} 个路径", lines.len())
                             } else {
                                 "已复制路径".into()
-                            };
+                            });
                             w.invalidate();
                         }
                     }
@@ -2278,6 +2374,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                     if let Ok(mut w) = ctx.inner.try_borrow_mut() {
                         let indices: Vec<usize> = w.state.selected_items.iter().copied().collect();
                         w.state.remove_items(&indices);
+                        w.sync_status_timer();
                         w.save_config_now();
                         w.relayout();
                         w.invalidate();
@@ -2290,6 +2387,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                         let indices: Vec<usize> = w.state.selected_items.iter().copied().collect();
                         let resolver = w.resolver.clone();
                         w.state.move_items_to_group(&indices, target_g, &resolver);
+                        w.sync_status_timer();
                         w.save_config_now();
                         w.relayout();
                         w.invalidate();
@@ -2417,7 +2515,7 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                         w.icons.clear();
                         w.renderer.clear_icon_bitmaps();
                         w.start_background_probe();
-                        w.state.status_text = "正在刷新图标与路径状态...".into();
+                        w.set_status("正在刷新图标与路径状态...");
                         w.invalidate();
                     }
                 }
@@ -2456,7 +2554,7 @@ fn delete_group_with_confirm(ctx: &Rc<WindowCtx>, idx: usize) {
             return;
         };
         if w.state.groups.len() <= 1 || idx >= w.state.groups.len() {
-            w.state.status_text = "至少保留一个分组".into();
+            w.set_status("至少保留一个分组");
             w.invalidate();
             return;
         }
@@ -2570,16 +2668,23 @@ unsafe extern "system" fn main_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    // Commit any active rename and focus main window BEFORE processing WM_LBUTTONDOWN
-    if msg == WM_LBUTTONDOWN {
+    // Commit any active rename BEFORE processing WM_LBUTTONDOWN or WM_MOUSEWHEEL
+    if msg == WM_LBUTTONDOWN || msg == WM_MOUSEWHEEL {
         let has_rename = ctx
             .inner
             .try_borrow()
             .map_or(false, |w| w.rename_target != RenameTarget::None);
         if has_rename {
-            run_deferred(&ctx, DeferredAction::CommitRename);
+            run_deferred(
+                &ctx,
+                DeferredAction::CommitRename {
+                    restore_focus: msg == WM_MOUSEWHEEL,
+                },
+            );
         }
-        let _ = SetFocus(ctx.hwnd);
+        if msg == WM_LBUTTONDOWN {
+            let _ = SetFocus(ctx.hwnd);
+        }
     }
 
     let (res, action) = {
@@ -2651,7 +2756,7 @@ unsafe extern "system" fn rename_edit_proc(
         if msg == WM_KEYDOWN {
             let vk = wparam.0 as u32;
             if vk == VK_RETURN.0 as u32 {
-                run_deferred(&ctx, DeferredAction::CommitRename);
+                run_deferred(&ctx, DeferredAction::CommitRename { restore_focus: true });
                 return LRESULT(0);
             }
             if vk == VK_ESCAPE.0 as u32 {

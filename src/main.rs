@@ -162,11 +162,17 @@ mod tests {
         assert_eq!(st.filtered_indices(), vec![2]);
         st.filter_text.clear();
 
-        // Add & move groups, cannot delete last group
+        // Add & move groups, remove before selected keeps selection on same group
         let g2_idx = st.add_group(Some("开发".into()));
         assert_eq!(g2_idx, 1);
+        let g3_idx = st.add_group(Some("设计".into()));
+        assert_eq!(g3_idx, 2);
+        assert_eq!(st.current_group().name, "设计");
+        assert!(st.remove_group(0)); // remove "默认" before "设计"
+        assert_eq!(st.current_group().name, "设计");
+
         assert!(st.move_group(1, 0, false));
-        assert_eq!(st.groups[0].name, "开发");
+        assert_eq!(st.groups[0].name, "设计");
         assert!(st.remove_group(0));
         assert!(!st.remove_group(0)); // cannot remove last group
     }

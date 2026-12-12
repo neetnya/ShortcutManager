@@ -117,6 +117,18 @@ impl ShortcutItem {
 
     pub fn default_display_name(&self) -> String {
         let trimmed = self.path.trim_end_matches(['\\', '/']);
+        if trimmed == "." {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(name) = exe
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return name.to_string();
+                }
+            }
+        }
         let p = Path::new(trimmed);
         let name = p
             .file_name()
@@ -316,7 +328,9 @@ impl AppState {
             return false;
         }
         self.groups.remove(idx);
-        if self.selected_group >= self.groups.len() {
+        if idx < self.selected_group {
+            self.selected_group -= 1;
+        } else if self.selected_group >= self.groups.len() {
             self.selected_group = self.groups.len() - 1;
         }
         self.selected_items.clear();
@@ -484,7 +498,11 @@ impl AppState {
         self.selected_items.clear();
         self.anchor_item = None;
         let target_name = self.groups[target_group_idx].name.clone();
-        self.status_text = format!("已移动到「{}」（{} 项）", target_name, added);
+        self.status_text = if added > 0 {
+            format!("已移动到「{}」（{} 项）", target_name, added)
+        } else {
+            format!("所选条目在「{}」中已存在", target_name)
+        };
         added
     }
 

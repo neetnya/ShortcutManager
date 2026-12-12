@@ -249,8 +249,71 @@ unsafe fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmapData> {
     let result = (|| -> Option<IconBitmapData> {
         let hbm_color = info.hbmColor;
         let hbm_mask = info.hbmMask;
+
+        // Handle monochrome icons (hbmColor is null; hbmMask contains double-height AND + XOR masks)
         if hbm_color.is_invalid() {
-            return None;
+            if hbm_mask.is_invalid() {
+                return None;
+            }
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                hbm_mask,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            ) == 0
+            {
+                return None;
+            }
+            let w = bm.bmWidth as u32;
+            let total_h = bm.bmHeight as u32;
+            let h = total_h / 2;
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w as i32;
+            bmi.bmiHeader.biHeight = -(total_h as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut raw = vec![0u8; (w * total_h * 4) as usize];
+            let lines = GetDIBits(
+                mem_dc,
+                hbm_mask,
+                0,
+                total_h,
+                Some(raw.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            if lines <= 0 {
+                return None;
+            }
+            let half = (w * h * 4) as usize;
+            let and_mask = &raw[..half];
+            let xor_mask = &raw[half..half * 2];
+            let mut out = vec![0u8; half];
+            for i in (0..half).step_by(4) {
+                let and_bit = and_mask[i] != 0;
+                let xor_bit = xor_mask[i] != 0;
+                if !and_bit {
+                    let c = if xor_bit { 255u8 } else { 0u8 };
+                    out[i] = c;
+                    out[i + 1] = c;
+                    out[i + 2] = c;
+                    out[i + 3] = 255;
+                }
+            }
+            return Some(IconBitmapData {
+                width: w,
+                height: h,
+                bgra: out,
+            });
         }
 
         let mut bm = BITMAP::default();
