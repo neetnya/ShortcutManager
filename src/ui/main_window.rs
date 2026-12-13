@@ -140,6 +140,8 @@ enum DeferredAction {
     ShowTabMenu { group_idx: Option<usize>, cx: i32, cy: i32 },
     ShowEmptyMenu { cx: i32, cy: i32 },
     ShowTrayMenu,
+    HideToTray,
+    RestoreFromTray,
     ExitApp,
     FocusSearch,
     ClearSearchText,
@@ -753,18 +755,19 @@ impl MainWindow {
         self.invalidate();
     }
 
-    fn prepare_hide_to_tray(&mut self) -> bool {
-        if self.in_tray {
-            return false;
+    /// Prepares state and registers the tray icon before hiding the window.
+    /// Returns `Some(true)` to hide into tray, `Some(false)` to fall back to `SW_MINIMIZE`,
+    /// or `None` if the window is already hidden in tray.
+    fn prepare_hide_to_tray(&mut self) -> Option<bool> {
+        if self.in_tray && unsafe { !IsWindowVisible(self.hwnd).as_bool() } {
+            return None;
         }
         self.rename_target = RenameTarget::None;
         self.save_geometry_now();
         if !self.tray.show() {
-            // Failed to register tray icon (e.g., Explorer restarting); minimize instead of hiding invisibly
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            }
-            return false;
+            // Failed to register tray icon even after retries; minimize instead of hiding invisibly
+            self.in_tray = false;
+            return Some(false);
         }
         self.in_tray = true;
         if !self.settings.has_shown_tray_hint {
@@ -777,24 +780,13 @@ impl MainWindow {
             self.save_settings_now();
         }
         self.renderer.discard_device_resources();
-        true
+        Some(true)
     }
 
-    fn restore_from_tray(&mut self) {
+    /// Marks the window as restored from tray and returns `(always_on_top, needs_probe)`.
+    fn prepare_restore_from_tray(&mut self) -> (bool, bool) {
         self.in_tray = false;
-        ensure_window_on_screen(self.hwnd);
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
-        }
-        force_foreground(self.hwnd);
-        if self.settings.always_on_top {
-            set_topmost_no_activate(self.hwnd, true);
-        }
-        if !self.has_probed {
-            self.start_background_probe();
-        }
-        self.invalidate();
+        (self.settings.always_on_top, !self.has_probed)
     }
 
     fn cancel_active_drag(&mut self) {
@@ -1705,7 +1697,7 @@ impl MainWindow {
                         let m = ctx.active_modal.get();
                         force_foreground(if !m.is_invalid() { m } else { self.hwnd });
                     } else if self.in_tray || unsafe { !IsWindowVisible(self.hwnd).as_bool() } {
-                        self.restore_from_tray();
+                        return (Some(LRESULT(0)), DeferredAction::RestoreFromTray);
                     } else {
                         force_foreground(self.hwnd);
                     }
@@ -1717,10 +1709,10 @@ impl MainWindow {
                 if ctx.modal_busy.get() {
                     let m = ctx.active_modal.get();
                     force_foreground(if !m.is_invalid() { m } else { self.hwnd });
+                    (Some(LRESULT(0)), DeferredAction::None)
                 } else {
-                    self.restore_from_tray();
+                    (Some(LRESULT(0)), DeferredAction::RestoreFromTray)
                 }
-                (Some(LRESULT(0)), DeferredAction::None)
             }
 
             WM_APP_ICON_READY => {
@@ -1795,10 +1787,7 @@ impl MainWindow {
                     return (Some(LRESULT(0)), DeferredAction::None);
                 }
                 let action = match ev {
-                    WM_LBUTTONUP | WM_MBUTTONUP => {
-                        self.restore_from_tray();
-                        DeferredAction::None
-                    }
+                    WM_LBUTTONUP | WM_MBUTTONUP => DeferredAction::RestoreFromTray,
                     WM_RBUTTONUP => DeferredAction::ShowTrayMenu,
                     _ => DeferredAction::None,
                 };
@@ -1845,14 +1834,7 @@ impl MainWindow {
 
             WM_CLOSE => {
                 if self.settings.close_to_tray && !self.force_exit {
-                    if self.prepare_hide_to_tray() {
-                        unsafe {
-                            let _ = ShowWindow(self.rename_edit, SW_HIDE);
-                            let _ = ShowWindow(self.hwnd, SW_HIDE);
-                        }
-                        trim_working_set();
-                    }
-                    (Some(LRESULT(0)), DeferredAction::None)
+                    (Some(LRESULT(0)), DeferredAction::HideToTray)
                 } else {
                     (Some(LRESULT(0)), DeferredAction::ExitApp)
                 }
@@ -2012,6 +1994,53 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         },
+
+        DeferredAction::HideToTray => {
+            let outcome = ctx
+                .inner
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut w| w.prepare_hide_to_tray());
+            match outcome {
+                Some(true) => {
+                    unsafe {
+                        let _ = ShowWindow(ctx.rename_edit, SW_HIDE);
+                        let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+                    }
+                    trim_working_set();
+                }
+                Some(false) => unsafe {
+                    let _ = ShowWindow(ctx.hwnd, SW_MINIMIZE);
+                },
+                None => {}
+            }
+        }
+
+        DeferredAction::RestoreFromTray => {
+            let Some((always_on_top, needs_probe)) = ctx
+                .inner
+                .try_borrow_mut()
+                .ok()
+                .map(|mut w| w.prepare_restore_from_tray())
+            else {
+                return;
+            };
+            ensure_window_on_screen(ctx.hwnd);
+            unsafe {
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = ShowWindow(ctx.hwnd, SW_RESTORE);
+            }
+            force_foreground(ctx.hwnd);
+            if always_on_top {
+                set_topmost_no_activate(ctx.hwnd, true);
+            }
+            if let Ok(mut w) = ctx.inner.try_borrow_mut() {
+                if needs_probe {
+                    w.start_background_probe();
+                }
+                w.invalidate();
+            }
+        }
 
         DeferredAction::ExitApp => {
             if let Ok(mut w) = ctx.inner.try_borrow_mut() {
@@ -2614,16 +2643,14 @@ fn run_deferred(ctx: &Rc<WindowCtx>, action: DeferredAction) {
         DeferredAction::ShowTrayMenu => {
             let cmd = TrayIcon::show_context_menu_for(ctx.hwnd);
             match cmd {
-                Some(TRAY_CMD_SHOW) => {
-                    if let Ok(mut w) = ctx.inner.try_borrow_mut() {
-                        w.restore_from_tray();
-                    }
-                }
+                Some(TRAY_CMD_SHOW) => run_deferred(ctx, DeferredAction::RestoreFromTray),
                 Some(TRAY_CMD_SETTINGS) => {
-                    if let Ok(mut w) = ctx.inner.try_borrow_mut() {
-                        if w.in_tray {
-                            w.restore_from_tray();
-                        }
+                    let need_restore = ctx
+                        .inner
+                        .try_borrow()
+                        .map_or(false, |w| w.in_tray || unsafe { !IsWindowVisible(ctx.hwnd).as_bool() });
+                    if need_restore {
+                        run_deferred(ctx, DeferredAction::RestoreFromTray);
                     }
                     run_deferred(ctx, DeferredAction::OpenSettings);
                 }

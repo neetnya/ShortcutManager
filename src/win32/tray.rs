@@ -40,11 +40,9 @@ impl TrayIcon {
         self.visible
     }
 
-    /// Shows the tray icon; returns true if the icon is now registered in the notification area.
+    /// Shows the tray icon idempotently; returns true if the icon is registered in the notification area.
+    /// Handles already-existing icons (`NIM_MODIFY` fallback) and transient Explorer IPC failures via retries.
     pub fn show(&mut self) -> bool {
-        if self.visible {
-            return true;
-        }
         let mut nid = self.base_nid();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
@@ -52,15 +50,32 @@ impl TrayIcon {
         copy_wide_into(&mut nid.szTip, "快捷方式管理器");
 
         unsafe {
-            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                self.visible = true;
+            if self.visible && Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                return true;
+            }
+            for attempt in 0..3 {
+                if Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                    || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                {
+                    self.visible = true;
+                    return true;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
             }
         }
-        self.visible
+        self.visible = false;
+        false
     }
 
     /// Recreates the tray icon after Explorer restarts (`TaskbarCreated`).
+    /// Deletes any stale registration first so `NIM_ADD` does not fail on duplicate `(hWnd, uID)`.
     pub fn recreate(&mut self) -> bool {
+        let nid = self.base_nid();
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
         self.visible = false;
         self.show()
     }
